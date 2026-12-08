@@ -2,6 +2,7 @@
 mod bus;
 mod cdrom;
 mod cpu;
+mod disc;
 mod gte;
 mod gpu;
 mod raster;
@@ -18,6 +19,7 @@ fn bios_path() -> PathBuf {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:")); }
     let path = args.get(1).map(PathBuf::from).unwrap_or_else(bios_path);
     let bios = match std::fs::read(&path) {
         Ok(b) => b,
@@ -90,3 +92,28 @@ fn dump_vram(bus: &Bus, path: &str) {
 ").unwrap();
     f.write_all(&rgb).unwrap();
 }
+
+/// psxp --disc D:  -> look at a real disc in a drive
+#[cfg(windows)]
+fn disc_info(letter: &str) {
+    use disc::Disc;
+    let mut d = match disc::windows_drive::WindowsDrive::open(letter) {
+        Ok(d) => d,
+        Err(e) => { println!("can't read a disc in {letter}: {e}"); return; }
+    };
+    println!("disc in {letter}: {} sectors ({:.1} MB)", d.length(), d.length() as f64 * 2352.0 / 1e6);
+    for t in d.tracks() { println!("  track {:2}  {}  starts at sector {}", t.number, if t.audio { "audio" } else { "data " }, t.start); }
+    let mut raw = [0u8; disc::RAW_SECTOR];
+    match d.read_raw(16, &mut raw) {
+        Ok(()) => println!("sector 16 raw: sync {:02x?} header {:02x?} mode {}", &raw[0..12], &raw[12..15], raw[15]),
+        Err(e) => println!("raw read failed: {e}"),
+    }
+    match disc::read_root_file(&mut d, "SYSTEM.CNF") {
+        Ok(Some(cnf)) => println!("SYSTEM.CNF:
+{}", String::from_utf8_lossy(&cnf)),
+        Ok(None) => println!("no SYSTEM.CNF (not a PS1 game disc?)"),
+        Err(e) => println!("couldn't read the file system: {e}"),
+    }
+}
+#[cfg(not(windows))]
+fn disc_info(_: &str) { println!("real drives on this OS are coming soon"); }
