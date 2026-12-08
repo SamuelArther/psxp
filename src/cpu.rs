@@ -287,7 +287,8 @@ impl Cpu {
             0x0f => self.set(rt, imm << 16), // LUI
             0x10 => self.cop0(ins, rs, rt, rd),
             0x12 => self.cop2(ins, rs, rt, rd),
-            0x11 | 0x13 => self.exception(Exception::CoprocessorUnusable), // COP1, COP3 don't exist
+            // COP1 and COP3 don't exist, but if a program enables them they quietly do nothing
+            0x11 | 0x13 => { if !self.cop_usable(op & 3) { self.exception(Exception::CoprocessorUnusable); } }
             // ---- loads ----
             0x20 | 0x21 | 0x23 | 0x24 | 0x25 => {
                 let addr = self.reg(rs).wrapping_add(imm_se);
@@ -363,18 +364,21 @@ impl Cpu {
                 bus.write32(a, w);
             }
             0x32 => { // LWC2: load a GTE data register
+                if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
                 let v = bus.read32(addr);
                 self.gte_data[rt as usize] = v;
             }
             0x3a => { // SWC2: store a GTE data register
+                if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
                 if self.sr & (1 << 16) != 0 { return; }
                 bus.write32(addr, self.gte_data[rt as usize]);
             }
-            0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => self.exception(Exception::CoprocessorUnusable),
+            // LWC0/1/3, SWC0/1/3: nothing to load into, but allowed when that coprocessor is enabled
+            0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => { if !self.cop_usable(op & 3) { self.exception(Exception::CoprocessorUnusable); } }
             _ => self.exception(Exception::ReservedInstruction),
         }
     }
@@ -406,12 +410,18 @@ impl Cpu {
                 let mode = self.sr & 0x3f;
                 self.sr = (self.sr & !0xf) | (mode >> 2);
             }
-            _ => self.exception(Exception::ReservedInstruction),
+            _ => {} // unknown COP0 operations do nothing on real hardware
         }
     }
 
+    /// Is coprocessor n switched on (Status register CU bits)?
+    /// (COP0's own instructions always work in kernel mode; that's handled in cop0, not here.)
+    fn cop_usable(&self, n: u32) -> bool {
+        self.sr & (1 << (28 + n)) != 0
+    }
+
     fn cop2(&mut self, ins: u32, rs: u32, rt: u32, rd: u32) {
-        if self.sr & (1 << 30) == 0 { return self.exception(Exception::CoprocessorUnusable); }
+        if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
         if ins & (1 << 25) != 0 {
             // a GTE command: the 3D math. TODO: the GTE module
             return;
