@@ -280,6 +280,7 @@ impl Bus {
                 let v = match ch {
                     6 => if i == words - 1 { 0xff_ffff } else { addr.wrapping_sub(4) & 0x1f_ffff }, // clear the ordering table
                     2 => self.gpu.read(),
+                    3 => self.cdrom.dma_word(),
                     _ => 0,
                 };
                 set32(&mut self.ram, a as usize, v);

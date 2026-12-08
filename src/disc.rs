@@ -61,7 +61,14 @@ pub mod windows_drive {
         h: Handle,
         tracks: Vec<Track>,
         length: u32,
+        /// read-ahead: asking the drive for one sector at a time is slow, so grab a chunk
+        /// and hand the next sectors out of memory (cache_start = first LBA in `cache`)
+        cache: Vec<u8>,
+        cache_start: u32,
     }
+
+    /// how many sectors to read from the drive at once
+    const CHUNK: u32 = 16;
 
     // the handle is only ever used from one thread at a time
     unsafe impl Send for WindowsDrive {}
@@ -85,7 +92,7 @@ pub mod windows_drive {
             // read-only access
             let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null_mut(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
             if h == INVALID { return Err(std::io::Error::last_os_error()); }
-            let mut d = WindowsDrive { h, tracks: vec![], length: 0 };
+            let mut d = WindowsDrive { h, tracks: vec![], length: 0, cache: vec![], cache_start: 0 };
             // is there a disc in it?
             ioctl(h, IOCTL_STORAGE_CHECK_VERIFY, &[], &mut [])?;
             d.read_toc()?;
@@ -113,22 +120,152 @@ pub mod windows_drive {
         fn tracks(&self) -> &[Track] { &self.tracks }
         fn length(&self) -> u32 { self.length }
         fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
+            let n = self.cache.len() / RAW_SECTOR;
+            if !(lba >= self.cache_start && ((lba - self.cache_start) as usize) < n) {
+                self.fill_cache(lba)?;
+            }
+            let o = (lba - self.cache_start) as usize * RAW_SECTOR;
+            out.copy_from_slice(&self.cache[o..o + RAW_SECTOR]);
+            Ok(())
+        }
+    }
+
+    impl WindowsDrive {
+        fn fill_cache(&mut self, lba: u32) -> std::io::Result<()> {
+            // don't read past the end of the disc or across a data/audio track change
+            let track = self.tracks.iter().rev().find(|t| t.start <= lba).cloned();
+            let audio = track.as_ref().map(|t| t.audio).unwrap_or(false);
+            let track_end = self.tracks.iter().find(|t| t.start > lba).map(|t| t.start).unwrap_or(self.length);
+            let count = CHUNK.min(track_end.saturating_sub(lba)).max(1);
             // RAW_READ_INFO: DiskOffset (bytes, as if sectors were 2048), SectorCount, TrackMode
             // TrackMode: 0 = YellowMode2 for data (on drives tested this returns the full 2352-byte
             // sector with sync + header), 2 = CDDA for audio. PSXP_RAWMODE overrides it for odd drives.
-            let audio = self.tracks.iter().rev().find(|t| t.start <= lba).map(|t| t.audio).unwrap_or(false);
+            let mode = std::env::var("PSXP_RAWMODE").ok().and_then(|v| v.parse().ok()).unwrap_or(if audio { 2u32 } else { 0u32 });
             let mut info = [0u8; 16];
             info[0..8].copy_from_slice(&(lba as u64 * 2048).to_le_bytes());
-            info[8..12].copy_from_slice(&1u32.to_le_bytes());
-            let mode = std::env::var("PSXP_RAWMODE").ok().and_then(|v| v.parse().ok()).unwrap_or(if audio { 2u32 } else { 0u32 });
+            info[8..12].copy_from_slice(&count.to_le_bytes());
             info[12..16].copy_from_slice(&mode.to_le_bytes());
-            let n = ioctl(self.h, IOCTL_CDROM_RAW_READ, &info, out)?;
-            if n as usize != RAW_SECTOR {
+            self.cache.resize(count as usize * RAW_SECTOR, 0);
+            let got = match ioctl(self.h, IOCTL_CDROM_RAW_READ, &info, &mut self.cache) {
+                Ok(n) => n as usize,
+                Err(_) if count > 1 => {
+                    // some drives refuse big reads near damaged spots: fall back to one sector
+                    info[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    self.cache.resize(RAW_SECTOR, 0);
+                    ioctl(self.h, IOCTL_CDROM_RAW_READ, &info, &mut self.cache)? as usize
+                }
+                Err(e) => { self.cache.clear(); return Err(e); }
+            };
+            self.cache.truncate(got / RAW_SECTOR * RAW_SECTOR);
+            self.cache_start = lba;
+            if self.cache.is_empty() {
                 return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short sector read"));
             }
             Ok(())
         }
     }
+}
+
+// ---------------------------------------------------------------------------------
+// Disc images: .cue sheets pointing at one or more .bin files (raw 2352-byte sectors),
+// or a lone .bin / .img with a single data track.
+// ---------------------------------------------------------------------------------
+pub struct Image {
+    tracks: Vec<Track>,
+    length: u32,
+    /// (first LBA, file, sector offset inside that file) for each piece of the disc
+    parts: Vec<(u32, std::fs::File, u32)>,
+}
+
+impl Image {
+    pub fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if ext == "cue" { Self::open_cue(path) } else {
+            let f = std::fs::File::open(path)?;
+            let len = (f.metadata()?.len() / RAW_SECTOR as u64) as u32;
+            Ok(Image { tracks: vec![Track { number: 1, audio: false, start: 0 }], length: len, parts: vec![(0, f, 0)] })
+        }
+    }
+
+    fn open_cue(path: &std::path::Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let mut img = Image { tracks: vec![], length: 0, parts: vec![] };
+        // where the current FILE starts on the disc, and how many sectors it has
+        let mut file_start = 0u32;
+        let mut file_len = 0u32;
+        let mut cur: Option<(u8, bool)> = None;
+        let mut pregap = 0u32;
+        for line in text.lines() {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            match w.first().map(|s| s.to_ascii_uppercase()).as_deref() {
+                Some("FILE") => {
+                    // the name is in quotes and may contain spaces
+                    let name = line.split('"').nth(1).map(str::to_string).unwrap_or_else(|| w.get(1).unwrap_or(&"").to_string());
+                    let f = std::fs::File::open(dir.join(&name))?;
+                    file_start += file_len;
+                    file_start += pregap; pregap = 0;
+                    file_len = (f.metadata()?.len() / RAW_SECTOR as u64) as u32;
+                    img.parts.push((file_start, f, 0));
+                }
+                Some("TRACK") => {
+                    let n = w.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let audio = w.get(2).map(|m| m.eq_ignore_ascii_case("AUDIO")).unwrap_or(false);
+                    cur = Some((n, audio));
+                }
+                Some("PREGAP") => { pregap += w.get(1).map(|t| msf_text(t)).unwrap_or(0); }
+                Some("INDEX") => {
+                    let idx: u32 = w.get(1).and_then(|s| s.parse().ok()).unwrap_or(1);
+                    let at = w.get(2).map(|t| msf_text(t)).unwrap_or(0);
+                    if idx == 1 { if let Some((n, audio)) = cur.take() {
+                        img.tracks.push(Track { number: n, audio, start: file_start + at + pregap });
+                    } }
+                }
+                _ => {}
+            }
+        }
+        img.length = file_start + file_len + pregap;
+        if img.tracks.is_empty() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cue sheet has no tracks")); }
+        Ok(img)
+    }
+}
+
+/// "mm:ss:ff" -> sectors
+fn msf_text(t: &str) -> u32 {
+    let v: Vec<u32> = t.split(':').map(|x| x.parse().unwrap_or(0)).collect();
+    if v.len() == 3 { (v[0] * 60 + v[1]) * 75 + v[2] } else { 0 }
+}
+
+impl Disc for Image {
+    fn tracks(&self) -> &[Track] { &self.tracks }
+    fn length(&self) -> u32 { self.length }
+    fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let Some(p) = self.parts.iter_mut().rev().find(|p| p.0 <= lba) else {
+            out.fill(0); return Ok(());
+        };
+        let off = (lba - p.0 + p.2) as u64 * RAW_SECTOR as u64;
+        p.1.seek(SeekFrom::Start(off))?;
+        // reading inside a pregap or past the end of a file just gives silence/zeros
+        let mut got = 0;
+        while got < RAW_SECTOR {
+            let n = p.1.read(&mut out[got..])?;
+            if n == 0 { break; }
+            got += n;
+        }
+        out[got..].fill(0);
+        Ok(())
+    }
+}
+
+/// Open whatever the player gave us: a drive letter ("D:"), a .cue, or a .bin.
+pub fn open(arg: &str) -> std::io::Result<Box<dyn Disc + Send>> {
+    let a = arg.trim_end_matches(['\\', '/']);
+    #[cfg(windows)]
+    if a.len() == 2 && a.ends_with(':') {
+        return Ok(Box::new(windows_drive::WindowsDrive::open(a)?));
+    }
+    Ok(Box::new(Image::open(std::path::Path::new(arg))?))
 }
 
 /// Find a file in the disc's root folder (ISO 9660) and return its contents.

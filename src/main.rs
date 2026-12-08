@@ -27,7 +27,18 @@ fn main() {
     };
     let mut bus = Bus::new(bios);
     // optional: a PS-EXE to run once the BIOS has booted (test programs, homebrew)
-    let mut exe = args.get(3).filter(|s| !s.is_empty()).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
+    // optional 3rd argument: a PS-EXE to sideload, OR a disc (drive letter like D:, .cue, .bin)
+    let third = args.get(3).filter(|s| !s.is_empty()).cloned();
+    let is_disc = third.as_deref().map(|a| {
+        let l = a.to_lowercase();
+        (a.len() <= 3 && a.as_bytes().get(1) == Some(&b':')) || l.ends_with(".cue") || l.ends_with(".bin") || l.ends_with(".img")
+    }).unwrap_or(false);
+    if is_disc {
+        let a = third.as_deref().unwrap();
+        if let Err(e) = cdrom::insert(&mut bus.cdrom, a) { eprintln!("couldn't open the disc {a}: {e}"); std::process::exit(1); }
+        println!("[psxp] disc inserted: {a}");
+    }
+    let mut exe = third.filter(|_| !is_disc).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
     let mut cpu = Cpu::new();
 
     // Boot the BIOS and show what it prints on its debug output (TTY), until it's
@@ -52,6 +63,10 @@ fn main() {
         bus.add_cycles(((cpu.cycles - before) * 2) as u32);
     }
     if let Some(out) = args.get(4) { dump_vram(&bus, out); }
+    if std::env::var_os("PSXP_DEBUG_END").is_some() {
+        eprintln!("irq_stat={:03x} irq_mask={:03x} sr={:08x} cause={:08x}", bus.irq_stat, bus.irq_mask, cpu.sr, cpu.cause);
+        eprintln!("{}", bus.cdrom.debug());
+    }
     let secs = start.elapsed().as_secs_f64();
     println!(
         "\n[psxp] ran {} instructions in {:.2}s ({:.0} million/sec), pc = {:08x}",
