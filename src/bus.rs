@@ -5,6 +5,10 @@
 //! The same memory shows up at three addresses (KUSEG, KSEG0, KSEG1): the top bits
 //! only change caching, so we strip them off first.
 
+use crate::cdrom::CdRom;
+use crate::gpu::Gpu;
+use crate::timers::Timers;
+
 pub const RAM_SIZE: usize = 2 * 1024 * 1024;
 pub const BIOS_SIZE: usize = 512 * 1024;
 
@@ -32,6 +36,15 @@ pub struct Bus {
     /// Characters the BIOS/game printed to its debug output (TTY).
     pub tty: String,
     io: Vec<u8>, // plain storage for I/O registers we only need to remember for now
+    pub gpu: Gpu,
+    pub timers: Timers,
+    pub cdrom: CdRom,
+    // ---- DMA: moves blocks of memory between RAM and the other chips without the CPU ----
+    pub dma_madr: [u32; 7],
+    pub dma_bcr: [u32; 7],
+    pub dma_chcr: [u32; 7],
+    pub dpcr: u32,
+    pub dicr: u32,
 }
 
 impl Bus {
@@ -47,6 +60,14 @@ impl Bus {
             log_unknown: false,
             tty: String::new(),
             io: vec![0; 0x2000],
+            gpu: Gpu::new(),
+            timers: Timers::default(),
+            cdrom: CdRom::new(),
+            dma_madr: [0; 7],
+            dma_bcr: [0; 7],
+            dma_chcr: [0; 7],
+            dpcr: 0x0765_4321,
+            dicr: 0,
         }
     }
 
@@ -119,13 +140,42 @@ impl Bus {
         }
     }
 
-    // ---------- I/O registers (each chip gets its own module as it's built) ----------
+    // ---------- time ----------
+    /// Advance every chip by some CPU cycles and collect their interrupts.
+    pub fn tick(&mut self, cycles: u32) {
+        let lines_before = self.gpu.hblanks;
+        self.gpu.tick(cycles);
+        if self.gpu.vblank_irq { self.gpu.vblank_irq = false; self.irq(0); }
+        let hblanks = self.gpu.hblanks - lines_before;
+        // dot clock: GPU clock / divider that depends on the horizontal resolution
+        let div = match (self.gpu.display_mode >> 6 & 1, self.gpu.display_mode & 3) { (1, _) => 7, (_, 0) => 10, (_, 1) => 8, (_, 2) => 5, _ => 4 };
+        let dots = cycles * 11 / 7 / div;
+        let t = self.timers.tick(cycles, dots, hblanks);
+        for n in 0..3 { if t & (1 << n) != 0 { self.irq(4 + n); } }
+        if self.cdrom.tick(cycles) { self.irq(2); }
+    }
+
+    pub fn irq(&mut self, n: u32) { self.irq_stat |= 1 << n; }
+
+    // ---------- I/O registers ----------
     fn io_read(&mut self, p: u32, size: u32) -> u32 {
         match p {
             0x1f80_1070 => self.irq_stat,
             0x1f80_1074 => self.irq_mask,
-            // GPUSTAT: until the GPU exists, say "ready for everything" so the BIOS keeps going
-            0x1f80_1814 => 0x1c00_0000,
+            0x1f80_1080..=0x1f80_10ef => {
+                let ch = ((p >> 4) & 7) as usize;
+                match p & 0xf { 0 => self.dma_madr[ch], 4 => self.dma_bcr[ch], 8 => self.dma_chcr[ch], _ => 0 }
+            }
+            0x1f80_10f0 => self.dpcr,
+            0x1f80_10f4 => self.dicr,
+            0x1f80_1100..=0x1f80_112f => self.timers.read(((p >> 4) & 3) as usize, p & 0xc),
+            0x1f80_1800..=0x1f80_1803 => {
+                let mut v = 0;
+                for i in 0..size { v |= (self.cdrom.read((p + i) & 3) as u32) << (8 * i); }
+                v
+            }
+            0x1f80_1810 => self.gpu.read(),
+            0x1f80_1814 => self.gpu.status(),
             _ => {
                 let o = (p - 0x1f80_1000) as usize;
                 let mut v = 0;
@@ -138,6 +188,28 @@ impl Bus {
         match p {
             0x1f80_1070 => self.irq_stat &= v, // writing 0 bits acknowledges those interrupts
             0x1f80_1074 => self.irq_mask = v & 0x7ff,
+            0x1f80_1080..=0x1f80_10ef => {
+                let ch = ((p >> 4) & 7) as usize;
+                match p & 0xf {
+                    0 => self.dma_madr[ch] = v & 0xff_ffff,
+                    4 => self.dma_bcr[ch] = v,
+                    8 => { self.dma_chcr[ch] = v; self.dma_maybe_run(ch); }
+                    _ => {}
+                }
+            }
+            0x1f80_10f0 => self.dpcr = v,
+            0x1f80_10f4 => {
+                // bits 24-30 are "done" flags: writing 1 clears them
+                let flags = (self.dicr & !(v & 0x7f00_0000)) & 0x7f00_0000;
+                self.dicr = (v & 0x00ff_803f) | flags;
+                self.update_dicr_master();
+            }
+            0x1f80_1100..=0x1f80_112f => self.timers.write(((p >> 4) & 3) as usize, p & 0xc, v),
+            0x1f80_1800..=0x1f80_1803 => {
+                for i in 0..size { self.cdrom.write((p + i) & 3, (v >> (8 * i)) as u8); }
+            }
+            0x1f80_1810 => self.gpu.gp0(v),
+            0x1f80_1814 => self.gpu.gp1(v),
             // expansion region 2: the BIOS writes boot progress codes ("POST") here
             0x1f80_2041 => {}
             _ => {
@@ -145,6 +217,79 @@ impl Bus {
                 for i in 0..size as usize { self.io[o + i] = (v >> (8 * i)) as u8; }
             }
         }
+    }
+
+    // ---------- DMA ----------
+    fn dma_maybe_run(&mut self, ch: usize) {
+        let c = self.dma_chcr[ch];
+        let sync = (c >> 9) & 3;
+        let enabled = self.dpcr & (1 << (ch * 4 + 3)) != 0;
+        let started = c & (1 << 24) != 0 && (sync != 0 || c & (1 << 28) != 0);
+        if !enabled || !started { return; }
+        // transfers happen instantly (faster than the real console, which games don't mind)
+        match sync {
+            2 => self.dma_linked_list(ch),
+            _ => self.dma_block(ch),
+        }
+        self.dma_chcr[ch] &= !((1 << 24) | (1 << 28));
+        // "transfer done" interrupt
+        if self.dicr & (1 << (16 + ch)) != 0 {
+            self.dicr |= 1 << (24 + ch);
+            self.update_dicr_master();
+        }
+    }
+
+    fn update_dicr_master(&mut self) {
+        let was = self.dicr & (1 << 31) != 0;
+        let en = (self.dicr >> 16) & 0x7f;
+        let fl = (self.dicr >> 24) & 0x7f;
+        let on = self.dicr & (1 << 15) != 0 || (self.dicr & (1 << 23) != 0 && en & fl != 0);
+        if on { self.dicr |= 1 << 31; } else { self.dicr &= !(1 << 31); }
+        if on && !was { self.irq(3); }
+    }
+
+    fn dma_block(&mut self, ch: usize) {
+        let c = self.dma_chcr[ch];
+        let to_ram = c & 1 == 0;
+        let step: u32 = if c & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
+        let bcr = self.dma_bcr[ch];
+        let words = if (c >> 9) & 3 == 0 {
+            if bcr & 0xffff == 0 { 0x10000 } else { bcr & 0xffff }
+        } else {
+            (bcr & 0xffff) * (bcr >> 16)
+        };
+        let mut addr = self.dma_madr[ch] & 0x1f_fffc;
+        for i in 0..words {
+            let a = addr & 0x1f_fffc;
+            if to_ram {
+                let v = match ch {
+                    6 => if i == words - 1 { 0xff_ffff } else { addr.wrapping_sub(4) & 0x1f_ffff }, // clear the ordering table
+                    2 => self.gpu.read(),
+                    _ => 0,
+                };
+                set32(&mut self.ram, a as usize, v);
+            } else {
+                let v = le32(&self.ram, a as usize);
+                if ch == 2 { self.gpu.gp0(v); }
+            }
+            addr = addr.wrapping_add(step);
+        }
+        if (c >> 9) & 3 == 1 { self.dma_madr[ch] = addr & 0xff_ffff; self.dma_bcr[ch] &= 0xffff; }
+    }
+
+    /// GPU command lists: each packet says how many words follow and where the next packet is.
+    fn dma_linked_list(&mut self, ch: usize) {
+        let mut addr = self.dma_madr[ch] & 0x1f_fffc;
+        for _ in 0..0x10_0000 { // safety net against a list that loops forever
+            let header = le32(&self.ram, addr as usize);
+            for i in 1..=(header >> 24) {
+                let v = le32(&self.ram, ((addr + i * 4) & 0x1f_fffc) as usize);
+                if ch == 2 { self.gpu.gp0(v); }
+            }
+            if header & 0x80_0000 != 0 { break; }
+            addr = header & 0x1f_fffc;
+        }
+        self.dma_madr[ch] = 0xff_ffff;
     }
 
     fn unknown(&mut self, what: &str, p: u32, v: u32) {

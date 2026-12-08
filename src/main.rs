@@ -1,6 +1,11 @@
 //! PSXP: a from-scratch PlayStation emulator.
 mod bus;
+mod cdrom;
 mod cpu;
+mod gte;
+mod gpu;
+mod raster;
+mod timers;
 
 use bus::Bus;
 use cpu::Cpu;
@@ -20,7 +25,7 @@ fn main() {
     };
     let mut bus = Bus::new(bios);
     // optional: a PS-EXE to run once the BIOS has booted (test programs, homebrew)
-    let mut exe = args.get(3).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
+    let mut exe = args.get(3).filter(|s| !s.is_empty()).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
     let mut cpu = Cpu::new();
 
     // Boot the BIOS and show what it prints on its debug output (TTY), until it's
@@ -37,13 +42,14 @@ fn main() {
         }
         if pc == 0x0003_0000 {
             println!("\n[psxp] BIOS finished booting after {} instructions", cpu.cycles);
-            match exe.take() {
-                Some(e) => load_exe(&e, &mut cpu, &mut bus),
-                None => break,
-            }
+            if let Some(e) = exe.take() { load_exe(&e, &mut cpu, &mut bus); }
         }
+        let before = cpu.cycles;
         cpu.step(&mut bus);
+        // until real memory timing is in, count ~2 cycles per instruction (the PS1's average)
+        bus.tick(((cpu.cycles - before) * 2) as u32);
     }
+    if let Some(out) = args.get(4) { dump_vram(&bus, out); }
     let secs = start.elapsed().as_secs_f64();
     println!(
         "\n[psxp] ran {} instructions in {:.2}s ({:.0} million/sec), pc = {:08x}",
@@ -68,4 +74,19 @@ fn load_exe(e: &[u8], cpu: &mut Cpu, bus: &mut Bus) {
     cpu.pc = pc;
     cpu.next_pc = pc.wrapping_add(4);
     println!("[psxp] running EXE at {pc:08x}");
+}
+
+/// Save all of VRAM as a picture (for checking the GPU without a window).
+fn dump_vram(bus: &Bus, path: &str) {
+    let v = &bus.gpu.raster.vram;
+    let mut rgb = Vec::with_capacity(1024 * 512 * 3);
+    for p in v.iter() {
+        let c = |x: u16| ((x & 31) << 3 | (x & 31) >> 2) as u8;
+        rgb.extend_from_slice(&[c(*p), c(*p >> 5), c(*p >> 10)]);
+    }
+    let mut f = std::fs::File::create(path).unwrap();
+    use std::io::Write;
+    write!(f, "P6 1024 512 255
+").unwrap();
+    f.write_all(&rgb).unwrap();
 }

@@ -1,0 +1,210 @@
+//! The software renderer: draws triangles, rectangles and lines into VRAM pixel by pixel,
+//! following the PS1's own rules (fill rules, dithering, semi-transparency, texture lookup,
+//! mask bit). This is the "exactly like the console" renderer. The native-4K renderer
+//! will run on the graphics card and use the same inputs.
+
+use crate::gpu::{VRAM_H, VRAM_W};
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Vertex {
+    pub x: i32,
+    pub y: i32,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub u: u8,
+    pub v: u8,
+}
+
+#[derive(Clone, Copy)]
+pub struct DrawState {
+    pub texpage: u16,
+    pub tex_window: u32,
+    pub clip: (i32, i32, i32, i32),
+    pub mask_set: bool,
+    pub mask_check: bool,
+    pub dither: bool,
+}
+
+// the PS1's 4x4 dither pattern, added to 8-bit colors before they're cut down to 5 bits
+const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
+
+#[derive(Clone)]
+pub struct Raster {
+    pub vram: Vec<u16>,
+}
+
+impl Raster {
+    pub fn new() -> Self { Raster { vram: vec![0; VRAM_W * VRAM_H] } }
+
+    #[inline(always)]
+    pub fn vram_get(&self, x: usize, y: usize) -> u16 { self.vram[(y & 511) * VRAM_W + (x & 1023)] }
+
+    #[inline(always)]
+    pub fn vram_write_masked(&mut self, x: usize, y: usize, v: u16, set: bool, check: bool) {
+        let i = (y & 511) * VRAM_W + (x & 1023);
+        if check && self.vram[i] & 0x8000 != 0 { return; }
+        self.vram[i] = v | if set { 0x8000 } else { 0 };
+    }
+
+    pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: u16) {
+        for yy in 0..h { for xx in 0..w { self.vram[((y + yy) & 511) * VRAM_W + ((x + xx) & 1023)] = c; } }
+    }
+
+    pub fn copy(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, w: usize, h: usize, set: bool, check: bool) {
+        for yy in 0..h {
+            for xx in 0..w {
+                let p = self.vram_get(sx + xx, sy + yy);
+                self.vram_write_masked(dx + xx, dy + yy, p, set, check);
+            }
+        }
+    }
+
+    /// Look up one texel through the texture page, color table (CLUT) and texture window.
+    #[inline(always)]
+    fn texel(&self, page: u16, clut: u16, u: u8, v: u8, win: u32) -> u16 {
+        let (mx, my, ox, oy) = (win & 0x1f, (win >> 5) & 0x1f, (win >> 10) & 0x1f, (win >> 15) & 0x1f);
+        let u = ((u as u32 & !(mx * 8)) | ((ox & mx) * 8)) as usize;
+        let v = ((v as u32 & !(my * 8)) | ((oy & my) * 8)) as usize;
+        let bx = (page as usize & 0xf) * 64;
+        let by = ((page as usize >> 4) & 1) * 256;
+        let cx = (clut as usize & 0x3f) * 16;
+        let cy = (clut as usize >> 6) & 0x1ff;
+        match (page >> 7) & 3 {
+            0 => {
+                let w = self.vram_get(bx + u / 4, by + v);
+                self.vram_get(cx + ((w >> ((u & 3) * 4)) & 0xf) as usize, cy)
+            }
+            1 => {
+                let w = self.vram_get(bx + u / 2, by + v);
+                self.vram_get(cx + ((w >> ((u & 1) * 8)) & 0xff) as usize, cy)
+            }
+            _ => self.vram_get(bx + u, by + v),
+        }
+    }
+
+    /// Final step for one pixel: shading, dither, semi-transparency, mask, write.
+    #[inline(always)]
+    fn plot(&mut self, st: &DrawState, x: i32, y: i32, rgb: (i32, i32, i32), texel: Option<u16>, semi: bool, raw: bool, dither: bool) {
+        let i = (y as usize & 511) * VRAM_W + (x as usize & 1023);
+        let dest = self.vram[i];
+        if st.mask_check && dest & 0x8000 != 0 { return; }
+        let (mut r, mut g, mut b);
+        let mut blend = semi;
+        let mut mask = st.mask_set;
+        match texel {
+            Some(t) => {
+                if t == 0 { return; } // fully black texel = see-through
+                blend = semi && t & 0x8000 != 0;
+                mask |= t & 0x8000 != 0;
+                let (tr, tg, tb) = ((t & 0x1f) as i32, ((t >> 5) & 0x1f) as i32, ((t >> 10) & 0x1f) as i32);
+                if raw {
+                    r = tr << 3; g = tg << 3; b = tb << 3;
+                } else {
+                    // texture color x vertex color, where 128 = "no change"
+                    r = (tr << 3) * rgb.0 >> 7; g = (tg << 3) * rgb.1 >> 7; b = (tb << 3) * rgb.2 >> 7;
+                }
+            }
+            None => { r = rgb.0; g = rgb.1; b = rgb.2; }
+        }
+        if dither {
+            let d = DITHER[(y & 3) as usize][(x & 3) as usize];
+            r += d; g += d; b += d;
+        }
+        let (mut r, mut g, mut b) = ((r.clamp(0, 255) >> 3), (g.clamp(0, 255) >> 3), (b.clamp(0, 255) >> 3));
+        if blend {
+            let (br, bg, bb) = ((dest & 0x1f) as i32, ((dest >> 5) & 0x1f) as i32, ((dest >> 10) & 0x1f) as i32);
+            let mix = |bk: i32, f: i32| -> i32 {
+                match (st.texpage >> 5) & 3 {
+                    0 => (bk + f) >> 1,
+                    1 => (bk + f).min(31),
+                    2 => (bk - f).max(0),
+                    _ => (bk + (f >> 2)).min(31),
+                }
+            };
+            r = mix(br, r); g = mix(bg, g); b = mix(bb, b);
+        }
+        self.vram[i] = (r | g << 5 | b << 10) as u16 | if mask { 0x8000 } else { 0 };
+    }
+
+    pub fn triangle(&mut self, st: &DrawState, v: [Vertex; 3], tex: Option<u16>, shaded: bool, semi: bool, raw: bool) {
+        let [a, mut b, mut c] = v;
+        // the GPU skips triangles that are too big
+        let xs = [a.x, b.x, c.x];
+        let ys = [a.y, b.y, c.y];
+        if xs.iter().max().unwrap() - xs.iter().min().unwrap() >= 1024 { return; }
+        if ys.iter().max().unwrap() - ys.iter().min().unwrap() >= 512 { return; }
+        let mut area = (b.x - a.x) as i64 * (c.y - a.y) as i64 - (b.y - a.y) as i64 * (c.x - a.x) as i64;
+        if area == 0 { return; }
+        if area < 0 { std::mem::swap(&mut b, &mut c); area = -area; }
+
+        let (cx1, cy1, cx2, cy2) = st.clip;
+        let minx = xs.iter().copied().min().unwrap().max(cx1);
+        let maxx = xs.iter().copied().max().unwrap().min(cx2);
+        let miny = ys.iter().copied().min().unwrap().max(cy1);
+        let maxy = ys.iter().copied().max().unwrap().min(cy2);
+        if minx > maxx || miny > maxy { return; }
+
+        // edge functions: >0 inside. Top-left rule: pixels exactly on a right/bottom edge aren't drawn
+        let edge = |p: &Vertex, q: &Vertex, x: i64, y: i64| (q.x - p.x) as i64 * (y - p.y as i64) - (q.y - p.y) as i64 * (x - p.x as i64);
+        let top_left = |p: &Vertex, q: &Vertex| (q.y < p.y) || (q.y == p.y && q.x > p.x);
+        let bias = [
+            if top_left(&b, &c) { 0 } else { -1 },
+            if top_left(&c, &a) { 0 } else { -1 },
+            if top_left(&a, &b) { 0 } else { -1 },
+        ];
+        let flat = (a.r as i32, a.g as i32, a.b as i32);
+        for y in miny..=maxy {
+            for x in minx..=maxx {
+                let w0 = edge(&b, &c, x as i64, y as i64);
+                let w1 = edge(&c, &a, x as i64, y as i64);
+                let w2 = edge(&a, &b, x as i64, y as i64);
+                if w0 + bias[0] < 0 || w1 + bias[1] < 0 || w2 + bias[2] < 0 { continue; }
+                let lerp = |pa: u8, pb: u8, pc: u8| ((w0 * pa as i64 + w1 * pb as i64 + w2 * pc as i64) / area) as i32;
+                let rgb = if shaded { (lerp(a.r, b.r, c.r), lerp(a.g, b.g, c.g), lerp(a.b, b.b, c.b)) } else { flat };
+                let texel = tex.map(|clut| {
+                    let (u, vv) = (lerp(a.u, b.u, c.u) as u8, lerp(a.v, b.v, c.v) as u8);
+                    self.texel(st.texpage, clut, u, vv, st.tex_window)
+                });
+                self.plot(st, x, y, rgb, texel, semi, raw, st.dither);
+            }
+        }
+    }
+
+    pub fn rect(&mut self, st: &DrawState, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8), tex: Option<(u8, u8, u16)>, semi: bool, raw: bool, flip_x: bool, flip_y: bool) {
+        let (cx1, cy1, cx2, cy2) = st.clip;
+        let color = (rgb.0 as i32, rgb.1 as i32, rgb.2 as i32);
+        for yy in 0..h {
+            let py = y + yy;
+            if py < cy1 || py > cy2 { continue; }
+            for xx in 0..w {
+                let px = x + xx;
+                if px < cx1 || px > cx2 { continue; }
+                let texel = tex.map(|(u, v, clut)| {
+                    let tu = if flip_x { u.wrapping_sub(xx as u8) } else { u.wrapping_add(xx as u8) };
+                    let tv = if flip_y { v.wrapping_sub(yy as u8) } else { v.wrapping_add(yy as u8) };
+                    self.texel(st.texpage, clut, tu, tv, st.tex_window)
+                });
+                self.plot(st, px, py, color, texel, semi, raw, false); // rectangles are never dithered
+            }
+        }
+    }
+
+    pub fn line(&mut self, st: &DrawState, a: Vertex, b: Vertex, shaded: bool, semi: bool) {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        if dx.abs() >= 1024 || dy.abs() >= 512 { return; }
+        let steps = dx.abs().max(dy.abs());
+        let (cx1, cy1, cx2, cy2) = st.clip;
+        for i in 0..=steps {
+            let t = |p: i32, q: i32| if steps == 0 { p } else { p + ((q - p) * i + steps / 2 * (q - p).signum()) / steps };
+            let x = if steps == 0 { a.x } else { a.x + (dx * i + if dx >= 0 { steps / 2 } else { -(steps / 2) }) / steps };
+            let y = if steps == 0 { a.y } else { a.y + (dy * i + if dy >= 0 { steps / 2 } else { -(steps / 2) }) / steps };
+            if x < cx1 || x > cx2 || y < cy1 || y > cy2 { continue; }
+            let rgb = if shaded {
+                (t(a.r as i32, b.r as i32), t(a.g as i32, b.g as i32), t(a.b as i32, b.b as i32))
+            } else { (a.r as i32, a.g as i32, a.b as i32) };
+            self.plot(st, x, y, rgb, None, semi, false, st.dither && shaded);
+        }
+    }
+}
