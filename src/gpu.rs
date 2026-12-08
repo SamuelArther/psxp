@@ -299,8 +299,12 @@ impl Gpu {
     fn execute(&mut self) {
         let c = self.cmd.clone();
         let op = c[0] >> 24;
+        if std::env::var_os("PSXP_TRACE_GPU").is_some() {
+            eprintln!("gp0 {:08x?}", c);
+        }
         match op {
-            0x00 | 0x01 | 0x03..=0x1e => {}
+            0x01 => self.raster.invalidate_clut(),
+            0x00 | 0x03..=0x1e => {}
             0x1f => self.irq = true,
             0x02 => { // fill rectangle (ignores clip area and mask)
                 let x = (c[1] & 0x3f0) as usize;

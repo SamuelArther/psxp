@@ -32,10 +32,31 @@ const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [
 #[derive(Clone)]
 pub struct Raster {
     pub vram: Vec<u16>,
+    /// The GPU keeps a copy of the current color table (CLUT) inside the chip. It only reloads
+    /// it when a draw uses a different table, so changing the table in VRAM without switching
+    /// tables keeps the old colors. Some games rely on that.
+    clut_cache: [u16; 256],
+    clut_key: Option<(u16, u16)>,
 }
 
 impl Raster {
-    pub fn new() -> Self { Raster { vram: vec![0; VRAM_W * VRAM_H] } }
+    pub fn new() -> Self { Raster { vram: vec![0; VRAM_W * VRAM_H], clut_cache: [0; 256], clut_key: None } }
+
+    /// GP0(01h) "clear cache"
+    pub fn invalidate_clut(&mut self) { self.clut_key = None; }
+
+    fn load_clut(&mut self, page: u16, clut: u16) {
+        let depth = (page >> 7) & 3;
+        if depth >= 2 { return; }
+        let n: u16 = if depth == 0 { 16 } else { 256 };
+        // same table, and the cache already holds enough entries (a 256-color load also
+        // covers a later 16-color draw): keep using the cached colors
+        if let Some((c, loaded)) = self.clut_key { if c == clut && loaded >= n { return; } }
+        let cx = (clut as usize & 0x3f) * 16;
+        let cy = (clut as usize >> 6) & 0x1ff;
+        for i in 0..n as usize { self.clut_cache[i] = self.vram_get(cx + i, cy); }
+        self.clut_key = Some((clut, n));
+    }
 
     #[inline(always)]
     pub fn vram_get(&self, x: usize, y: usize) -> u16 { self.vram[(y & 511) * VRAM_W + (x & 1023)] }
@@ -52,11 +73,11 @@ impl Raster {
     }
 
     pub fn copy(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, w: usize, h: usize, set: bool, check: bool) {
+        // the GPU reads a whole line before writing it, so overlapping copies don't smear sideways
+        let mut line = vec![0u16; w];
         for yy in 0..h {
-            for xx in 0..w {
-                let p = self.vram_get(sx + xx, sy + yy);
-                self.vram_write_masked(dx + xx, dy + yy, p, set, check);
-            }
+            for xx in 0..w { line[xx] = self.vram_get(sx + xx, sy + yy); }
+            for xx in 0..w { self.vram_write_masked(dx + xx, dy + yy, line[xx], set, check); }
         }
     }
 
@@ -68,16 +89,15 @@ impl Raster {
         let v = ((v as u32 & !(my * 8)) | ((oy & my) * 8)) as usize;
         let bx = (page as usize & 0xf) * 64;
         let by = ((page as usize >> 4) & 1) * 256;
-        let cx = (clut as usize & 0x3f) * 16;
-        let cy = (clut as usize >> 6) & 0x1ff;
+        let _ = clut;
         match (page >> 7) & 3 {
             0 => {
                 let w = self.vram_get(bx + u / 4, by + v);
-                self.vram_get(cx + ((w >> ((u & 3) * 4)) & 0xf) as usize, cy)
+                self.clut_cache[((w >> ((u & 3) * 4)) & 0xf) as usize]
             }
             1 => {
                 let w = self.vram_get(bx + u / 2, by + v);
-                self.vram_get(cx + ((w >> ((u & 1) * 8)) & 0xff) as usize, cy)
+                self.clut_cache[((w >> ((u & 1) * 8)) & 0xff) as usize]
             }
             _ => self.vram_get(bx + u, by + v),
         }
@@ -138,6 +158,7 @@ impl Raster {
         if area == 0 { return; }
         if area < 0 { std::mem::swap(&mut b, &mut c); area = -area; }
 
+        if let Some(clut) = tex { self.load_clut(st.texpage, clut); }
         let (cx1, cy1, cx2, cy2) = st.clip;
         let minx = xs.iter().copied().min().unwrap().max(cx1);
         let maxx = xs.iter().copied().max().unwrap().min(cx2);
@@ -205,6 +226,7 @@ impl Raster {
     pub fn rect(&mut self, st: &DrawState, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8), tex: Option<(u8, u8, u16)>, semi: bool, raw: bool, flip_x: bool, flip_y: bool) {
         let (cx1, cy1, cx2, cy2) = st.clip;
         let color = (rgb.0 as i32, rgb.1 as i32, rgb.2 as i32);
+        if let Some((_, _, clut)) = tex { self.load_clut(st.texpage, clut); }
         for yy in 0..h {
             let py = y + yy;
             if py < cy1 || py > cy2 { continue; }
@@ -212,7 +234,8 @@ impl Raster {
                 let px = x + xx;
                 if px < cx1 || px > cx2 { continue; }
                 let texel = tex.map(|(u, v, clut)| {
-                    let tu = if flip_x { u.wrapping_sub(xx as u8) } else { u.wrapping_add(xx as u8) };
+                    // real hardware quirk: X-flipped rectangles read their texture one texel to the right
+                    let tu = if flip_x { u.wrapping_sub(xx as u8).wrapping_add(1) } else { u.wrapping_add(xx as u8) };
                     let tv = if flip_y { v.wrapping_sub(yy as u8) } else { v.wrapping_add(yy as u8) };
                     self.texel(st.texpage, clut, tu, tv, st.tex_window)
                 });

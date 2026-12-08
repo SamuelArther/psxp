@@ -8,6 +8,7 @@
 //! - Exceptions (syscalls, errors, interrupts) jump to a handler and remember where to come back.
 
 use crate::bus::Bus;
+use crate::gte::Gte;
 
 /// Why an exception happened (goes in COP0 Cause bits 2-6).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -50,9 +51,8 @@ pub struct Cpu {
     pub badvaddr: u32, // the bad address of the last address error
     pub cop0_misc: [u32; 16], // breakpoint registers etc (stored, not used yet)
 
-    // ---- COP2: the GTE (3D math). Registers only for now, the math comes later ----
-    pub gte_data: [u32; 32],
-    pub gte_ctrl: [u32; 32],
+    // ---- COP2: the GTE (3D math), see gte.rs ----
+    pub gte: Gte,
 
     pub cycles: u64,
     /// Optional hook: called before each instruction with (pc, bus). Used for TTY output.
@@ -80,8 +80,7 @@ impl Cpu {
             epc: 0,
             badvaddr: 0,
             cop0_misc: [0; 16],
-            gte_data: [0; 32],
-            gte_ctrl: [0; 32],
+            gte: Gte::new(),
             cycles: 0,
             trace: false,
         }
@@ -368,14 +367,14 @@ impl Cpu {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
                 let v = bus.read32(addr);
-                self.gte_data[rt as usize] = v;
+                self.gte.write_data(rt, v);
             }
             0x3a => { // SWC2: store a GTE data register
                 if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
                 if self.sr & (1 << 16) != 0 { return; }
-                bus.write32(addr, self.gte_data[rt as usize]);
+                bus.write32(addr, self.gte.read_data(rt));
             }
             // LWC0/1/3, SWC0/1/3: nothing to load into, but allowed when that coprocessor is enabled
             0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => { if !self.cop_usable(op & 3) { self.exception(Exception::CoprocessorUnusable); } }
@@ -423,14 +422,14 @@ impl Cpu {
     fn cop2(&mut self, ins: u32, rs: u32, rt: u32, rd: u32) {
         if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
         if ins & (1 << 25) != 0 {
-            // a GTE command: the 3D math. TODO: the GTE module
-            return;
+            // a GTE command: the 3D math
+            return self.gte.command(ins);
         }
         match rs {
-            0x00 => { let v = self.gte_data[rd as usize]; self.delayed_load(rt, v); } // MFC2
-            0x02 => { let v = self.gte_ctrl[rd as usize]; self.delayed_load(rt, v); } // CFC2
-            0x04 => self.gte_data[rd as usize] = self.reg(rt), // MTC2
-            0x06 => self.gte_ctrl[rd as usize] = self.reg(rt), // CTC2
+            0x00 => { let v = self.gte.read_data(rd); self.delayed_load(rt, v); } // MFC2
+            0x02 => { let v = self.gte.read_ctrl(rd); self.delayed_load(rt, v); } // CFC2
+            0x04 => self.gte.write_data(rd, self.reg(rt)), // MTC2
+            0x06 => self.gte.write_ctrl(rd, self.reg(rt)), // CTC2
             _ => self.exception(Exception::ReservedInstruction),
         }
     }

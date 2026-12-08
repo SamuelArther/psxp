@@ -81,7 +81,7 @@ fn dump_vram(bus: &Bus, path: &str) {
     let v = &bus.gpu.raster.vram;
     let mut rgb = Vec::with_capacity(1024 * 512 * 3);
     for p in v.iter() {
-        let c = |x: u16| ((x & 31) << 3 | (x & 31) >> 2) as u8;
+        let c = |x: u16| ((x & 31) << 3) as u8; // same 5->8 bit scaling as the reference captures
         rgb.extend_from_slice(&[c(*p), c(*p >> 5), c(*p >> 10)]);
     }
     let mut f = std::fs::File::create(path).unwrap();
