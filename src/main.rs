@@ -47,7 +47,7 @@ fn main() {
         let before = cpu.cycles;
         cpu.step(&mut bus);
         // until real memory timing is in, count ~2 cycles per instruction (the PS1's average)
-        bus.tick(((cpu.cycles - before) * 2) as u32);
+        bus.add_cycles(((cpu.cycles - before) * 2) as u32);
     }
     if let Some(out) = args.get(4) { dump_vram(&bus, out); }
     let secs = start.elapsed().as_secs_f64();

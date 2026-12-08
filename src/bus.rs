@@ -45,6 +45,9 @@ pub struct Bus {
     pub dma_chcr: [u32; 7],
     pub dpcr: u32,
     pub dicr: u32,
+    /// CPU cycles that happened but haven't been given to the other chips yet.
+    /// Chips get updated in batches (much faster), and always right before the CPU talks to them.
+    pending: u32,
 }
 
 impl Bus {
@@ -68,6 +71,7 @@ impl Bus {
             dma_chcr: [0; 7],
             dpcr: 0x0765_4321,
             dicr: 0,
+            pending: 0,
         }
     }
 
@@ -141,6 +145,15 @@ impl Bus {
     }
 
     // ---------- time ----------
+    #[inline(always)]
+    pub fn add_cycles(&mut self, n: u32) {
+        self.pending += n;
+        if self.pending >= 64 { self.catch_up(); }
+    }
+    pub fn catch_up(&mut self) {
+        if self.pending > 0 { let n = self.pending; self.pending = 0; self.tick(n); }
+    }
+
     /// Advance every chip by some CPU cycles and collect their interrupts.
     pub fn tick(&mut self, cycles: u32) {
         let lines_before = self.gpu.hblanks;
@@ -159,6 +172,7 @@ impl Bus {
 
     // ---------- I/O registers ----------
     fn io_read(&mut self, p: u32, size: u32) -> u32 {
+        self.catch_up();
         match p {
             0x1f80_1070 => self.irq_stat,
             0x1f80_1074 => self.irq_mask,
@@ -185,6 +199,7 @@ impl Bus {
         }
     }
     fn io_write(&mut self, p: u32, v: u32, size: u32) {
+        self.catch_up();
         match p {
             0x1f80_1070 => self.irq_stat &= v, // writing 0 bits acknowledges those interrupts
             0x1f80_1074 => self.irq_mask = v & 0x7ff,

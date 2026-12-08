@@ -154,20 +154,51 @@ impl Raster {
             if top_left(&a, &b) { 0 } else { -1 },
         ];
         let flat = (a.r as i32, a.g as i32, a.b as i32);
+
+        // Colors and texture coordinates change by a fixed amount per pixel step (a plane),
+        // like the GPU's own step-by-step interpolation. Worked out once per triangle in
+        // fixed point (16 fraction bits), then just added up while walking the pixels.
+        const FB: i64 = 16;
+        let plane = |pa: u8, pb: u8, pc: u8| -> (i64, i64) {
+            let (da, db) = (pb as i64 - pa as i64, pc as i64 - pa as i64);
+            let dx = (da * (c.y - a.y) as i64 - db * (b.y - a.y) as i64) << FB;
+            let dy = (db * (b.x - a.x) as i64 - da * (c.x - a.x) as i64) << FB;
+            (dx / area, dy / area)
+        };
+        let attrs: [(u8, u8, u8); 5] = [(a.r, b.r, c.r), (a.g, b.g, c.g), (a.b, b.b, c.b), (a.u, b.u, c.u), (a.v, b.v, c.v)];
+        let mut dx = [0i64; 5];
+        let mut dy = [0i64; 5];
+        let mut base = [0i64; 5];
+        let n = if tex.is_some() { 5 } else if shaded { 3 } else { 0 };
+        for k in 0..n {
+            if k < 3 && !shaded { continue; }
+            let (pa, pb, pc) = attrs[k];
+            let (gx, gy) = plane(pa, pb, pc);
+            dx[k] = gx; dy[k] = gy;
+            // value at (minx, y) for the first row, with +0.5 for rounding
+            base[k] = ((pa as i64) << FB) + gx * (minx - a.x) as i64 + gy * (miny - a.y) as i64 + (1 << (FB - 1));
+        }
+
+        // edge function values at the start of the row, and how they change per step
+        let e = [edge(&b, &c, minx as i64, miny as i64), edge(&c, &a, minx as i64, miny as i64), edge(&a, &b, minx as i64, miny as i64)];
+        let ex = [-(c.y - b.y) as i64, -(a.y - c.y) as i64, -(b.y - a.y) as i64];
+        let ey = [(c.x - b.x) as i64, (a.x - c.x) as i64, (b.x - a.x) as i64];
+        let mut row_e = e;
+        let mut row_attr = base;
         for y in miny..=maxy {
+            let mut w = row_e;
+            let mut at = row_attr;
             for x in minx..=maxx {
-                let w0 = edge(&b, &c, x as i64, y as i64);
-                let w1 = edge(&c, &a, x as i64, y as i64);
-                let w2 = edge(&a, &b, x as i64, y as i64);
-                if w0 + bias[0] < 0 || w1 + bias[1] < 0 || w2 + bias[2] < 0 { continue; }
-                let lerp = |pa: u8, pb: u8, pc: u8| ((w0 * pa as i64 + w1 * pb as i64 + w2 * pc as i64) / area) as i32;
-                let rgb = if shaded { (lerp(a.r, b.r, c.r), lerp(a.g, b.g, c.g), lerp(a.b, b.b, c.b)) } else { flat };
-                let texel = tex.map(|clut| {
-                    let (u, vv) = (lerp(a.u, b.u, c.u) as u8, lerp(a.v, b.v, c.v) as u8);
-                    self.texel(st.texpage, clut, u, vv, st.tex_window)
-                });
-                self.plot(st, x, y, rgb, texel, semi, raw, st.dither);
+                if w[0] + bias[0] >= 0 && w[1] + bias[1] >= 0 && w[2] + bias[2] >= 0 {
+                    let rgb = if shaded { ((at[0] >> FB) as i32, (at[1] >> FB) as i32, (at[2] >> FB) as i32) } else { flat };
+                    let texel = tex.map(|clut| self.texel(st.texpage, clut, (at[3] >> FB) as u8, (at[4] >> FB) as u8, st.tex_window));
+                    self.plot(st, x, y, rgb, texel, semi, raw, st.dither);
+                }
+                for k in 0..3 { w[k] += ex[k]; }
+                for k in 0..n { at[k] += dx[k]; }
             }
+            for k in 0..3 { row_e[k] += ey[k]; }
+            for k in 0..n { row_attr[k] += dy[k]; }
         }
     }
 
