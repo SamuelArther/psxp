@@ -583,15 +583,15 @@ impl Machine {
         }
     }
 
-    /// Run until the GPU starts its next vertical blank: one TV frame.
+    /// Run until the GPU has the next picture ready to show: one TV frame.
     fn run_frame(&mut self) {
-        let start = self.bus.gpu.frame;
+        let start = self.bus.gpu.shown;
         // PSXP_BIOS_TRACE=1: list every BIOS function call (like the test runner does)
         static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PSXP_BIOS_TRACE").is_some());
         let trace = *TRACE;
         // safety net: a frame is ~286,000 instructions, so this is way more than enough
         for _ in 0..4_000_000 {
-            if self.bus.gpu.frame != start { break; }
+            if self.bus.gpu.shown != start { break; }
             let pc = self.cpu.pc & 0x1fff_ffff;
             // BIOS putchar (A(3Ch) / B(3Dh)): show what it prints, a line at a time
             if trace && (pc == 0xa0 || pc == 0xb0 || pc == 0xc0) && !(self.cpu.regs[9] == 0x3c || self.cpu.regs[9] == 0x3d) {

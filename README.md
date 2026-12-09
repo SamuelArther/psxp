@@ -73,7 +73,7 @@ Everything is checked by tests that compare against a real console:
 | `python tests/ps1tests.py` | 35 programs from the [ps1-tests](https://github.com/JaCzekanski/ps1-tests) collection (CPU, DMA, GPU drawing and timing, GTE, SPU, timers, MDEC video, CD-ROM timing, laser position and disc swap), compared with captures from a real PlayStation | 35 / 35 with Sony's BIOS, 35 / 35 with ours |
 | `python tests/extra.py` | Peter Lemon's 31 CPU and GTE instruction tests (each draws PASS/FAIL against values from a real PS1) | 31 / 31 with Sony's BIOS, 31 / 31 with ours |
 | `python tests/extra.py --amidog` | amidog's psxtest_cpu and psxtest_cpx: every CPU instruction, exceptions, interrupts, branch delay slots, bus errors, hardware breakpoints | 2 / 2 with Sony's BIOS, 2 / 2 with ours |
-| (same, psxtest_gte) | every GTE register, every GTE command's timing, and every command's results | all green so far; the MVMVA command's test is still running after 160,000 frames (it tries a huge number of inputs) |
+| `python tests/extra.py --amidog gte` | amidog's psxtest_gte: every GTE register, every GTE command's results and timing (slow: nearly 3 hours; the Sony BIOS run was checked in four parts with save states) | 1 / 1 with Sony's BIOS, 1 / 1 with ours |
 
 Timing tests allow the real console's own wobble (a few % for the CPU/DMA/GPU/timers ones). The
 CD-ROM drive is a little computer of its own, and the same measurement on the same console
@@ -90,6 +90,9 @@ Left out, with the reason written next to them in `tests/ps1tests.py`: `timer-du
 console with a modified motherboard (a wire moved from the GPU to the CPU), and the ps1-tests
 programs that have no real-console capture to compare with (`gpu/benchmark` and the
 interactive SPU/pad tools).
+
+BIOS menu: `python tests/shell.py` boots Sony's BIOS with no disc and checks that the menu's
+text ("MEMORY CARD", "CD PLAYER", "MAIN MENU") is on screen on every frame for 200 frames.
 
 Games: `python tests/spyro.py` boots Spyro the Dragon from the real disc headless (no window),
 goes to its "load game" screen and checks that every memory card read finishes, with Sony's

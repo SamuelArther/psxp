@@ -11,8 +11,9 @@
 # (tests/roms is not part of the repo.)
 #
 # amidog's psxtest_cpu / psxtest_cpx (--amidog, about 15 minutes) and psxtest_gte
-# (--amidog gte; very slow: its MVMVA test alone runs past 160,000 frames): menus of CPU,
-# COP0 (exceptions, interrupts, breakpoints) and GTE tests, each checked against values measured on a real PS1, timing
+# (--amidog gte; very slow: about 570,000 frames, nearly 3 hours, because its MVMVA test
+# alone takes about 420,000 frames): menus of CPU, COP0 (exceptions, interrupts, breakpoints)
+# and GTE tests, each checked against values measured on a real PS1, timing
 # included. We press Start ("run all"), let it finish and read the result screen: every
 # test has an X/F/V/T line (exception, flags, value, timing) that is green (OK), brown (not
 # checked), yellow (warning) or red (error). There must be no yellow or red, and the line at
@@ -58,7 +59,7 @@ AMIDOG_DIR = os.path.join(ROOT, 'tests', 'roms', 'amidog')
 # psxtest_cpu runs everything by itself. The other two wait in a menu: Start (twice, in case
 # the first one comes while the program is still setting up the pads) = run all. The menu
 # is up by frame 300 with Sony's BIOS and by about 600 with ours, so press after that.
-AMIDOG = {'cpu': (4000, None), 'cpx': (24000, '800:start,1000:start'), 'gte': (160000, '800:start,1000:start')}
+AMIDOG = {'cpu': (4000, None), 'cpx': (24000, '800:start,1000:start'), 'gte': (600000, '800:start,1000:start')}
 
 def run_amidog(name, bios):
     exe = os.path.join(AMIDOG_DIR, name, f'psxtest_{name}.exe')
