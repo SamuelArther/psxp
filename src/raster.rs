@@ -332,6 +332,9 @@ impl Raster {
 }
 
 
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Raster { vram, clut_cache, clut_key, tex_tags, work });
+
 #[cfg(test)]
 mod tests {
     use super::*;

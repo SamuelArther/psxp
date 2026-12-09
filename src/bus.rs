@@ -645,3 +645,9 @@ fn set32(m: &mut [u8], o: usize, v: u32) { m[o..o + 4].copy_from_slice(&v.to_le_
 #[inline(always)]
 fn set16(m: &mut [u8], o: usize, v: u16) { m[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
 
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Bus { ram, scratch, irq_stat, irq_mask, cache_control, io, gpu, timers, cdrom, pad, spu, mdec,
+    dma_madr, dma_bcr, dma_chcr, dpcr, dicr, pending, now, write_queue_free, ram_read_ready, dma_due, dma_next,
+    dma_pos, dma_frac, in_dma }
+    // the BIOS chip never changes (it's whatever BIOS you start with); debug switches and text
+    skip { bios, log_unknown, tty });

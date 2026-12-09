@@ -704,6 +704,18 @@ impl Sio0 {
     }
 }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap_enum!(PadKind { None, Digital, DualShock });
+crate::snap_enum!(Talking { Nobody, Pad, Card, Ignoring });
+crate::snap!(Controller { kind, buttons, sticks, analog, analog_locked, config, config_used, rumble_map,
+    motor_small, motor_large, step, cmd, len, reply, old_xx });
+crate::snap_list!(Controller; [Controller; 2]);
+crate::snap_list!(MemCard; [MemCard; 2]);
+crate::snap!(Sio0 { mode, ctrl, baud, baud_timer, tx_data, tx_full, txen_latch, transferring, shift, transfer_left,
+    rx, rx_pos, rx_count, ack_waiting, ack_wait, ack_low, ack_low_left, irq_flag, irq_out, talking, pads, cards,
+    sio1 } skip { log, log_regs });
+
 #[cfg(test)]
 mod tests {
     use super::*;

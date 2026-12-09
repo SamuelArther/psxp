@@ -573,3 +573,7 @@ fn gte_cycles(op: u32) -> u64 {
     }
 }
 
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Cpu { regs, hi, lo, pc, next_pc, current_pc, load, pending, written, branch, delay_slot,
+    branch_taken, taken_slot, sr, cause, epc, badvaddr, cop0_misc, gte, cycles, icache, muldiv_ready, gte_ready }
+    skip { trace });

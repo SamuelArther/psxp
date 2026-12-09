@@ -10,6 +10,7 @@ mod mdec;
 mod pad;
 mod raster;
 mod spu;
+mod state;
 mod timers;
 
 use bus::Bus;

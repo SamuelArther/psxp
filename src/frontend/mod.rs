@@ -142,6 +142,30 @@ fn insert_disc(bus: &mut Bus, arg: &str) -> Result<(), String> {
     crate::cdrom::insert(&mut bus.cdrom, arg).map_err(|e| format!("couldn't put \"{arg}\" in the drive: {e}"))
 }
 
+/// Which game this is, for naming its save states: the program the disc boots (like
+/// SCUS_942.28 for Spyro, the same on every copy and every image of the game), or else the
+/// file's name.
+fn game_key(target: Option<&str>) -> String {
+    let Some(t) = target else { return "no-disc".into() };
+    let from_disc = (|| {
+        let first = crate::disc::playlist(t).ok()?.into_iter().next()?;
+        let mut d = crate::disc::open(&first).ok()?;
+        let cnf = crate::disc::read_root_file(&mut *d, "SYSTEM.CNF").ok()??;
+        let text = String::from_utf8_lossy(&cnf).into_owned();
+        let boot = text.lines().find(|l| l.trim_start().to_ascii_uppercase().starts_with("BOOT"))?;
+        let name = boot.rsplit(['\\', ':', '/']).next()?.split(';').next()?.trim().to_string();
+        (!name.is_empty()).then_some(name)
+    })();
+    let key = from_disc.unwrap_or_else(|| std::path::Path::new(t).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| t.to_string()));
+    key.chars().map(|c| if c.is_ascii_alphanumeric() || "._- ()".contains(c) { c } else { '_' }).collect()
+}
+
+/// ~/.psxp/states/<game>.state: one save state per game (F5 saves, F9 loads).
+fn state_path(key: &str) -> std::path::PathBuf {
+    let dir = crate::bios_path().parent().and_then(|p| p.parent()).map(|p| p.join("states")).unwrap_or_default();
+    dir.join(format!("{key}.state"))
+}
+
 /// A short name for a disc in messages ("Game (Disc 2).chd").
 fn disc_name(arg: &str) -> String {
     std::path::Path::new(arg).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| arg.to_string())
@@ -167,7 +191,9 @@ use crate::pad::button as ps;
 
 /// Where slot 1 and slot 2's cards live. PSXP_MCD1 / PSXP_MCD2 can point somewhere else.
 fn memcard_paths() -> [std::path::PathBuf; 2] {
-    let dir = crate::bios_path().parent().and_then(|p| p.parent()).map(|p| p.join("memcards")).unwrap_or_default();
+    let mut dir = crate::bios_path().parent().and_then(|p| p.parent()).map(|p| p.join("memcards")).unwrap_or_default();
+    // tests never touch the real cards
+    if cfg!(test) { dir = std::env::temp_dir().join("psxp-test-memcards"); let _ = std::fs::create_dir_all(&dir); }
     let pick = |var: &str, name: &str| std::env::var(var).ok().filter(|v| !v.is_empty()).map(Into::into).unwrap_or_else(|| dir.join(name));
     [pick("PSXP_MCD1", "card1.mcd"), pick("PSXP_MCD2", "card2.mcd")]
 }
@@ -483,6 +509,51 @@ impl Machine {
         m
     }
 
+    /// A save state of the whole console right now (see state.rs for the file format).
+    fn save_state(&self) -> Vec<u8> {
+        use crate::state::{piece, Snap};
+        let mut body = Vec::new();
+        piece(&mut body, "cpu", |o| self.cpu.save(o));
+        piece(&mut body, "bus", |o| self.bus.save(o));
+        // which of the game's discs is in, and whether a PS-EXE is still waiting to start
+        piece(&mut body, "disc_now", |o| (self.disc_now as u32).save(o));
+        piece(&mut body, "exe_waiting", |o| self.exe.is_some().save(o));
+        crate::state::to_file(&body)
+    }
+
+    /// Go back to a save state. The disc stays the game you're playing (if the state was
+    /// made with another of its discs in, that one goes in).
+    fn load_state(&mut self, file: &[u8]) -> Result<(), String> {
+        use crate::state::{find, pieces, Snap};
+        let body = crate::state::from_file(file)?;
+        let list = pieces(&body);
+        let (Some(cpu), Some(bus)) = (find(&list, "cpu"), find(&list, "bus")) else {
+            return Err("that save state has no console in it".into());
+        };
+        self.cards.update(&mut self.bus, true); // a save that's still waiting goes to the card first
+        // start from a freshly switched-on console, then put every saved value in
+        let mut cpu_now = Cpu::new();
+        let mut bus_now = Bus::new(self.bios.clone());
+        std::mem::swap(&mut bus_now.cdrom.disc, &mut self.bus.cdrom.disc);
+        std::mem::swap(&mut bus_now.pad, &mut self.bus.pad); // keeps the memory cards plugged in
+        cpu_now.load(cpu);
+        bus_now.load(bus);
+        self.cpu = cpu_now;
+        self.bus = bus_now;
+        let mut disc_now = self.disc_now as u32;
+        if let Some(d) = find(&list, "disc_now") { disc_now.load(d); }
+        if disc_now as usize != self.disc_now && (disc_now as usize) < self.discs.len() {
+            self.disc_now = disc_now as usize;
+            let d = self.discs[self.disc_now].clone();
+            if let Err(e) = insert_disc(&mut self.bus, &d) { eprintln!("[psxp] {e}"); }
+        }
+        let mut waiting = false;
+        if let Some(d) = find(&list, "exe_waiting") { waiting.load(d); }
+        self.exe = if waiting { self.exe_file.clone() } else { None };
+        self.tty_line.clear();
+        Ok(())
+    }
+
     /// Like pressing the console's reset button (F2). The disc that's in stays in.
     fn reset(&mut self) {
         self.cards.update(&mut self.bus, true); // don't lose a save that's still waiting
@@ -612,6 +683,8 @@ struct Options {
     /// picture shape: false = like a real TV (4:3, the default), true = "native": every PS1
     /// pixel square, so a 512x240 game looks twice as wide as it is tall. F7 flips it.
     native_aspect: bool,
+    /// the game's name for save states (see game_key)
+    game: String,
 }
 
 /// `--aspect 4:3` or `--aspect native` (also "tv" / "square" / "1:1")
@@ -643,6 +716,7 @@ impl Options {
             stats: env_on("PSXP_STATS"),
             swap_at: env("PSXP_SWAP_DISC").map(|v| parse_list(&v)).unwrap_or_default(),
             native_aspect: match env("PSXP_ASPECT") { Some(v) => parse_aspect(&v)?, None => false },
+            game: String::new(),
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -664,6 +738,7 @@ impl Options {
                 s => o.target = Some(s.to_string()),
             }
         }
+        o.game = game_key(o.target.as_deref());
         Ok(o)
     }
 }
@@ -683,7 +758,7 @@ pub fn play(args: &[String]) {
         }
     };
     let bios = match crate::load_bios(o.bios.as_deref()) {
-        Ok((b, name)) => { println!("[psxp] BIOS: {name}"); b }
+        Ok((b, name)) => { println!("[psxp] BIOS: {name}"); println!("[psxp] save state (F5 save, F9 load): {}", state_path(&o.game).display()); b }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     };
 
@@ -775,8 +850,25 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
                     p.set_title(&format!("{title}  - {what}"));
                     note = Some((what, Instant::now()));
                 }
-                // F5 / F9: save states will go here (not built yet)
-                Event::KeyDown { key: Key::F(5), .. } | Event::KeyDown { key: Key::F(9), .. } => {}
+                // F5: save the moment; F9: go back to it (one save state per game)
+                Event::KeyDown { key: Key::F(5), .. } => {
+                    let path = state_path(&o.game);
+                    let res = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&path, m.save_state()));
+                    let what = match res { Ok(()) => "state saved (F9 = load it)", Err(_) => "couldn't save the state" };
+                    println!("[psxp] {what}: {}", path.display());
+                    p.set_title(&format!("{title}  - {what}"));
+                    note = Some((what, Instant::now()));
+                }
+                Event::KeyDown { key: Key::F(9), .. } => {
+                    let path = state_path(&o.game);
+                    let what = match std::fs::read(&path).map_err(|_| "there's no saved state for this game yet (F5 saves one)".to_string()).and_then(|f| m.load_state(&f)) {
+                        Ok(()) => { samples.clear(); "state loaded" }
+                        Err(e) => { println!("[psxp] {e}"); "couldn't load the state" }
+                    };
+                    println!("[psxp] {what}: {}", path.display());
+                    p.set_title(&format!("{title}  - {what}"));
+                    note = Some((what, Instant::now()));
+                }
                 _ => {}
             }
         }
@@ -970,4 +1062,85 @@ pub fn write_wav(path: &std::path::Path, s: &[i16]) -> std::io::Result<()> {
     w.extend_from_slice(&bytes.to_le_bytes());
     for x in s { w.extend_from_slice(&x.to_le_bytes()); }
     std::fs::write(path, w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Our own BIOS and a test program (memory cards: see memcard_paths, tests use a temp
+    /// folder, never the real cards).
+    fn machine(exe: &str) -> Machine {
+        let (bios, _) = crate::load_bios(Some("builtin")).unwrap();
+        let exe = std::fs::read(exe).unwrap();
+        Machine::new(bios, Some(exe), None)
+    }
+
+    fn picture(m: &Machine) -> Frame {
+        let mut f = Frame { pixels: Vec::new(), width: 0, height: 0, aspect: 0.0 };
+        display_frame(&m.bus.gpu, &mut f);
+        f
+    }
+
+    /// Save in the middle of a running program, keep going, then load the state into a
+    /// brand-new console and run the same frames: every frame, all of RAM, VRAM and sound RAM
+    /// must come out identical. gpu/animated-triangle spins a shaded triangle (the picture
+    /// changes every frame); gpu/bandwidth keeps DMA, timers and GPU drawing timing busy.
+    #[test]
+    fn save_state_replays_pixel_for_pixel() {
+        // (our BIOS's boot screen takes about 420 frames, then the program starts)
+        replay("tests/roms/gpu/animated-triangle/animated-triangle.exe", 600, true);
+        replay("tests/roms/gpu/bandwidth/bandwidth.exe", 560, false); // drawing rectangles by then
+    }
+
+    fn replay(exe: &str, save_at: u32, moving: bool) {
+        let mut a = machine(exe);
+        for _ in 0..save_at { a.run_frame(); }
+        let state = a.save_state();
+        let mut b = machine(exe);
+        b.load_state(&state).unwrap();
+        let first = picture(&a);
+        let mut changed = false;
+        for f in 0..90 {
+            a.run_frame();
+            b.run_frame();
+            let (pa, pb) = (picture(&a), picture(&b));
+            assert!(pa.width == pb.width && pa.pixels == pb.pixels, "{exe}: frame {f} after loading differs");
+            changed |= pa.pixels != first.pixels;
+        }
+        assert!(changed || !moving, "{exe}: the picture should be moving");
+        assert!(a.bus.ram == b.bus.ram, "RAM differs");
+        assert!(a.bus.gpu.raster.vram == b.bus.gpu.raster.vram, "VRAM differs");
+        assert!(a.bus.spu.ram == b.bus.spu.ram, "sound RAM differs");
+        assert_eq!(a.bus.now, b.bus.now);
+        assert_eq!(a.cpu.pc, b.cpu.pc);
+        // and saving again gives the very same file
+        assert!(a.save_state() == b.save_state(), "the two consoles' states differ");
+    }
+
+    /// THE PROMISE (see state.rs): a version-1 state, kept in the repo forever, still loads
+    /// and puts back exactly the picture it was saved with.
+    #[test]
+    fn version_1_states_still_load() {
+        let file = std::fs::read("tests/states/v1.state").unwrap();
+        let mut m = machine("tests/roms/gpu/animated-triangle/animated-triangle.exe");
+        m.load_state(&file).unwrap();
+        let sum = m.bus.gpu.raster.vram.iter().fold(0u64, |h, &p| h.wrapping_mul(31).wrapping_add(p as u64));
+        assert_eq!(sum, V1_VRAM_SUM, "VRAM after loading the v1 state");
+        for _ in 0..30 { m.run_frame(); }
+    }
+    const V1_VRAM_SUM: u64 = 14106373345537654799;
+
+    /// How tests/states/v1.state was made (run by hand with --ignored, never again: that
+    /// file must stay exactly as version 1 wrote it).
+    #[test]
+    #[ignore]
+    fn make_v1_state() {
+        let mut m = machine("tests/roms/gpu/animated-triangle/animated-triangle.exe");
+        for _ in 0..600 { m.run_frame(); }
+        std::fs::create_dir_all("tests/states").unwrap();
+        std::fs::write("tests/states/v1.state", m.save_state()).unwrap();
+        let sum = m.bus.gpu.raster.vram.iter().fold(0u64, |h, &p| h.wrapping_mul(31).wrapping_add(p as u64));
+        println!("V1_VRAM_SUM = {sum}");
+    }
 }

@@ -64,7 +64,7 @@ enum Drive {
 enum AfterSeek { Read, Play, Stay }
 
 /// One answer waiting to be delivered: interrupt type (1-5) and the response bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct Answer {
     int: u8,
     bytes: Vec<u8>,
@@ -814,6 +814,62 @@ fn lba_to_msf_raw(x: u32) -> (u8, u8, u8) { ((x / 75 / 60) as u8, (x / 75 % 60) 
 fn bcd(v: u8) -> u8 { (v >> 4) * 10 + (v & 0xf) }
 fn to_bcd(v: u8) -> u8 { ((v / 10) << 4) | (v % 10) }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(CdRom { index, params, response, response_pos, irq_enable, irq_flags, data, data_pos, busy,
+    command, command_timer, second, ready, stat, mode, drive, drive_timer, setloc, setloc_pending, lba, sectors,
+    current, last_header, filter_file, filter_channel, muted, region, volume, volume_next, audio, xa,
+    report_count, lid_open, spin_down, toc_timer }
+    // the disc itself isn't saved: it's the game you load the state into
+    skip { disc, swap });
+crate::snap!(Answer { int, bytes });
+crate::snap_list!(Answer; VecDeque<Answer>);
+crate::snap!(XaDecoder { old, ring, p, sixstep });
+crate::snap_enum!(AfterSeek { Read, Play, Stay });
+
+impl crate::state::Snap for Drive {
+    fn save(&self, out: &mut Vec<u8>) {
+        match self {
+            Drive::Idle => out.push(0),
+            Drive::Seeking { then } => { out.push(1); then.save(out); }
+            Drive::Reading => out.push(2),
+            Drive::Playing => out.push(3),
+        }
+    }
+    fn load(&mut self, data: &[u8]) {
+        *self = match data.first() {
+            Some(0) => Drive::Idle,
+            Some(1) => { let mut then = AfterSeek::Stay; then.load(&data[1..]); Drive::Seeking { then } }
+            Some(2) => Drive::Reading,
+            Some(3) => Drive::Playing,
+            _ => return,
+        };
+    }
+}
+impl crate::state::Snap for (u8, Vec<u8>) {
+    fn save(&self, out: &mut Vec<u8>) { out.push(self.0); self.1.save(out); }
+    fn load(&mut self, data: &[u8]) { if let Some(&c) = data.first() { self.0 = c; self.1.load(&data[1..]); } }
+}
+impl crate::state::Snap for (i64, Answer) {
+    fn save(&self, out: &mut Vec<u8>) { out.extend_from_slice(&self.0.to_le_bytes()); self.1.save(out); }
+    fn load(&mut self, data: &[u8]) {
+        if data.len() < 8 { return; }
+        self.0 = i64::from_le_bytes(data[..8].try_into().unwrap());
+        self.1.load(&data[8..]);
+    }
+}
+impl crate::state::Snap for Box<[u8; RAW_SECTOR]> {
+    fn save(&self, out: &mut Vec<u8>) { (**self).save(out); }
+    fn load(&mut self, data: &[u8]) { (**self).load(data); }
+}
+impl crate::state::Snap for VecDeque<Box<[u8; RAW_SECTOR]>> {
+    fn save(&self, out: &mut Vec<u8>) { for s in self { out.extend_from_slice(&s[..]); } }
+    fn load(&mut self, data: &[u8]) {
+        if data.len() % RAW_SECTOR != 0 { return; }
+        self.clear();
+        for c in data.chunks(RAW_SECTOR) { self.push_back(Box::new(c.try_into().unwrap())); }
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -767,6 +767,11 @@ fn write_matrix(m: &mut Matrix, r: u32, v: u32) {
     }
 }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Gte { v, rgbc, otz, ir, sxy, sz, rgb, res1, mac, lzcs, rt, tr, llm, bk, lcm, fc, ofx, ofy, h,
+    dqa, dqb, zsf3, zsf4, flag, sf, lm, precise_sxy });
+
 #[cfg(test)]
 mod tests {
     use super::*;

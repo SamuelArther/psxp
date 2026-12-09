@@ -40,9 +40,16 @@ pixels, whichever you pick.
 | F2 | Reset |
 | F3 | The controller's ANALOG button |
 | F6 | Swap to the game's next disc |
+| F5 | Save state (one per game, in `~/.psxp/states/`) |
 | F7 | Picture shape: 4:3 TV / native pixels |
+| F9 | Load the save state |
 | F11 or Alt+Enter | Fullscreen |
 | Esc | Quit |
+
+**Save states.** F5 saves the exact moment, F9 goes back to it. Each game gets its own
+(named after the program on the disc, like `SCUS_942.28.state` for Spyro). A save state made by
+any PSXP version loads in every later one: that promise is tested. Your memory cards are never
+rolled back by loading a state.
 
 ## What has to be built
 

@@ -238,6 +238,13 @@ pub fn save_card_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(MemCard { flag, step, done, cmd, addr_hi, sector, sum, prev, sum_ok, buf }
+    // what's ON the card is your memory card file, not part of the moment in time: loading a
+    // state never rolls back your game saves
+    skip { inserted, data, dirty });
+
 #[cfg(test)]
 mod tests {
     use super::*;

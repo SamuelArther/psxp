@@ -1062,6 +1062,19 @@ fn fir(ring: &[i16; 64], pos: usize) -> i32 {
     sum + REVERB_FIR[19] * ring[(pos.wrapping_sub(19)) & 63] as i32
 }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap_enum!(Phase { Attack, Decay, Sustain, Release, Off });
+crate::snap!(Sweep { reg, level, counter });
+crate::snap!(Voice { vol_l, vol_r, pitch, start, adsr_lo, adsr_hi, repeat, level, phase, env_counter, addr,
+    counter, samples, old, older, flags, need_block, started, out });
+crate::snap_list!(Voice; [Voice; 24]);
+crate::snap!(Spu { ram, voices, regs, main_l, main_r, ctrl, pmon, non, eon, endx, xfer_addr, fifo, fifo_len, busy,
+    read_rep, irq_flag, irq_pending, noise_level, noise_timer, capture_pos, reverb_addr, rev_in, rev_out, rev_pos,
+    rev_right, cd_queue, cd_read, cd_count, cycles }
+    // sound already made for the speakers, and the debug .wav file
+    skip { out, wav });
+
 #[cfg(test)]
 mod tests {
     use super::*;

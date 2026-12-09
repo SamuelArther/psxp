@@ -506,3 +506,28 @@ pub fn rgb24_to_15(c: u32) -> u16 {
     (r | g << 5 | b << 10) as u16
 }
 
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Gpu { raster, mode, cmd, cmd_len, polyline, read_mode, gpuread, texpage, tex_window,
+    area_x1, area_y1, area_x2, area_y2, off_x, off_y, mask_set, mask_check, rect_flip_x, rect_flip_y,
+    display_x, display_y, h_range, v_range, display_mode, display_off, dma_dir, irq, tex_disable_allowed,
+    gpu_clock, line, line_clock, dot_frac, in_hblank, in_vblank, odd_frame, frame, vblank_irq, hblanks, busy });
+
+impl crate::state::Snap for Mode {
+    fn save(&self, out: &mut Vec<u8>) {
+        match *self {
+            Mode::Command => out.push(0),
+            Mode::ToVram { x, y, w, h, i } => { out.push(1); (x, y, w, h, i).save(out); }
+        }
+    }
+    fn load(&mut self, data: &[u8]) {
+        match data.first() {
+            Some(0) => *self = Mode::Command,
+            Some(1) => {
+                let mut t = (0u16, 0u16, 0u16, 0u16, 0u32);
+                t.load(&data[1..]);
+                *self = Mode::ToVram { x: t.0, y: t.1, w: t.2, h: t.3, i: t.4 };
+            }
+            _ => {}
+        }
+    }
+}

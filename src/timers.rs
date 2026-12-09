@@ -193,6 +193,11 @@ impl Timer {
 }
 
 
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Timer { counter, mode, target, frac, irq_done, hold_zero, blank_seen });
+crate::snap_list!(Timer; [Timer; 3]);
+crate::snap!(Timers { t });
+
 #[cfg(test)]
 mod tests {
     use super::*;

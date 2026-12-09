@@ -646,6 +646,35 @@ impl crate::bus::Bus {
     }
 }
 
+
+// ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
+crate::snap!(Mdec { dma_in_on, dma_out_on, cmd, cmd_word, words_left, status_low, params, fifo_in, in_locked,
+    blk_n, in_block, coef, k, q_scale, cr, cb, held, conv, conv_block, fifo_out, latch, last_read, iq_y, iq_uv,
+    scale, moved, dma_pos, dma_left_at });
+crate::snap!(OutWord { v, block, word });
+crate::snap_list!(OutWord; VecDeque<OutWord>);
+
+impl crate::state::Snap for Cmd {
+    fn save(&self, out: &mut Vec<u8>) {
+        out.push(match self { Cmd::Idle => 0, Cmd::Decode => 1, Cmd::QuantTable { color: false } => 2, Cmd::QuantTable { color: true } => 3, Cmd::ScaleTable => 4 });
+    }
+    fn load(&mut self, data: &[u8]) {
+        *self = match data.first() {
+            Some(0) => Cmd::Idle, Some(1) => Cmd::Decode, Some(2) => Cmd::QuantTable { color: false },
+            Some(3) => Cmd::QuantTable { color: true }, Some(4) => Cmd::ScaleTable, _ => return,
+        };
+    }
+}
+impl crate::state::Snap for Option<(u8, [i16; 64])> {
+    fn save(&self, out: &mut Vec<u8>) { if let Some((b, c)) = self { out.push(*b); c.save(out); } }
+    fn load(&mut self, data: &[u8]) {
+        if data.is_empty() { *self = None; return; }
+        let mut c = [0i16; 64];
+        c.load(&data[1..]);
+        *self = Some((data[0], c));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
