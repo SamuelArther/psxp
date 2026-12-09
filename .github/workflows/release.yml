@@ -41,7 +41,7 @@ jobs:
         # ROMs, BIOS dumps, firmware or games that can't be shipped with the code, so they run
         # locally (python tools/verify.py) and their scores go in status.json.
         # Skipped here: two save-state unit tests that load ps1-tests programs from tests/roms.
-        run: cargo test --release --locked --lib --bins --no-fail-fast -- --skip save_state_replays_pixel_for_pixel --skip version_1_states_still_load
+        run: cargo test --release --locked --bins --no-fail-fast -- --skip save_state_replays_pixel_for_pixel --skip version_1_states_still_load
       - name: Pack
         shell: bash
         run: |
@@ -82,7 +82,7 @@ jobs:
           - **Linux / macOS** (`-headless`): the window, sound and controllers are Windows-only for now, so these run games without a window (screenshots, `.wav` recordings, tests).
           - PSXP's own clean-room BIOS is built in, so it runs without one. Sony's BIOS is never included.
 
-          **What these builds were tested with:** GitHub's servers ran `cargo test --release --lib --bins -- --skip save_state_replays_pixel_for_pixel --skip version_1_states_still_load` on a clean checkout: the unit tests, except two save-state tests that need ps1-tests programs. The accuracy suites need test ROMs, BIOS dumps, firmware or games that can't be shipped with the code, so they did not run there. The scores in [status.json](https://github.com/SamuelArther/psxp/blob/main/status.json) (and on the fROM0 website) come from full local runs with every input present (`python tools/verify.py`, which refuses to run if anything is missing), each with its commit and command.
+          **What these builds were tested with:** GitHub's servers ran `cargo test --release --bins -- --skip save_state_replays_pixel_for_pixel --skip version_1_states_still_load` on a clean checkout: the unit tests, except two save-state tests that need ps1-tests programs. The accuracy suites need test ROMs, BIOS dumps, firmware or games that can't be shipped with the code, so they did not run there. The scores in [status.json](https://github.com/SamuelArther/psxp/blob/main/status.json) (and on the fROM0 website) come from full local runs with every input present (`python tools/verify.py`, which refuses to run if anything is missing), each with its commit and command.
 
           No games or BIOS dumps are included: use your own.
 
