@@ -1,0 +1,232 @@
+"""PSXP boot screen generator.
+
+Makes the boot screen as a list of real PS1 GPU commands (the same words a PS1 program
+sends to the graphics chip), plus a tiny PS-EXE that plays them, so the screen is drawn
+by the emulated PS1 itself at real PS1 quality (640x480, Gouraud polygons, 15-bit texture).
+
+The design (by Samuel): "PSXP" on top, a CPU chip tilted 45 degrees like a diamond in the
+middle (shaded red->orange->yellow, gold pins on all 4 sides, a pin-1 dot), and
+"(c) SAMUEL ARTHER 2026" underneath, text in dark navy, on a light grey background.
+Font: Zilla Slab Bold (SIL Open Font License, see OFL.txt), stretched wide.
+
+Usage: python bootscreen.py out.exe [preview.png]
+"""
+import math
+import struct
+import sys
+from PIL import Image, ImageDraw, ImageFont
+
+W, H = 640, 480
+CX, CY = 320, 240          # chip centre
+R = 118                    # chip body: centre to corner
+PIN_LEN = 13
+PINS = 11                  # pins per side
+BG = (176, 176, 176)
+NAVY = (0, 30, 80)
+HILITE = (255, 214, 150)   # the bright edge under engraved letters
+TOP_COL = (236, 176, 0)    # top + bottom corners (yellow)
+SIDE_COL = (168, 8, 8)     # left + right corners (red)
+MID_COL = (222, 96, 0)     # centre (orange)
+TEX_X, TEX_Y = 640, 0      # where the letter texture lives in VRAM (off-screen)
+
+FONT = 'ZillaSlab-Bold.ttf'
+SOUND_ADPCM = 'bootsound.adpcm'     # made by bootsound.py
+SOUND_FRAMES = 318                  # how long the sound lasts, in frames (5.3 s)
+
+
+def text_bitmap(text, size, stretch):
+    """Render text 1-bit (hard pixels, like real PS1 art), stretched wider."""
+    f = ImageFont.truetype(FONT, size)
+    l, t, r, b = f.getbbox(text)
+    im = Image.new('L', (r - l + 2, b - t + 2), 0)
+    ImageDraw.Draw(im).text((1 - l, 1 - t), text, font=f, fill=255)
+    im = im.resize((round(im.width * stretch), im.height), Image.LANCZOS)
+    return im.point(lambda v: 255 if v >= 128 else 0)
+
+
+def rgb15(r, g, b):
+    return (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)
+
+
+def col(c, k=1.0):
+    return (int(c[0] * k) & 0xff) | ((int(c[1] * k) & 0xff) << 8) | ((int(c[2] * k) & 0xff) << 16)
+
+
+def xy(x, y):
+    return (int(round(x)) & 0xffff) | ((int(round(y)) & 0xffff) << 16)
+
+
+def rot(x, y):
+    """chip space (axis-aligned square) -> screen (tilted 45 degrees)"""
+    a = math.radians(45)
+    return CX + x * math.cos(a) - y * math.sin(a), CY + x * math.sin(a) + y * math.cos(a)
+
+
+def scene(k, tex):
+    """GPU commands for one frame at brightness k (0..1)."""
+    out = []
+    # draw mode: texpage at TEX_X (15-bit), allow drawing to the displayed area, dithering on
+    out += [0xE1000000 | (TEX_X // 64) | (2 << 7) | (1 << 9) | (1 << 10)]
+    out += [0xE3000000, 0xE4000000 | (479 << 10) | 639, 0xE5000000]
+    out += [0x02000000 | col(BG, k), 0, xy(W, H)]                      # background
+    s = R / math.sqrt(2)                                               # half side of the square body
+    # pins: little gold quads sticking out of each side
+    for side in range(4):
+        for i in range(PINS):
+            t = (i + 0.5) / PINS * 2 - 1
+            along, w = t * s * 0.86, s * 0.05
+            pts = [(along - w, -s), (along + w, -s), (along - w, -s - PIN_LEN), (along + w, -s - PIN_LEN)]
+            pts = [(-y, x) if side == 1 else (-x, -y) if side == 2 else (y, -x) if side == 3 else (x, y) for x, y in pts]
+            sp = [rot(x, y) for x, y in pts]
+            out += [0x3A000000 | col((232, 186, 64), k), xy(*sp[0]), col((232, 186, 64), k), xy(*sp[1]),
+                    col((130, 92, 20), k), xy(*sp[2]), col((130, 92, 20), k), xy(*sp[3])]
+    # body: 4 Gouraud triangles from the centre so the middle can be orange
+    corners = [(0, -R, TOP_COL), (R, 0, SIDE_COL), (0, R, TOP_COL), (-R, 0, SIDE_COL)]
+    for i in range(4):
+        a, b = corners[i], corners[(i + 1) % 4]
+        out += [0x30000000 | col(MID_COL, k), xy(CX, CY), col(a[2], k), xy(CX + a[0], CY + a[1]), col(b[2], k), xy(CX + b[0], CY + b[1])]
+    # pin-1 dot near the top corner: a small octagon, a bit darker than the body there
+    dx, dy = CX, CY - R + 28
+    for i in range(8):
+        a1, a2 = math.radians(i * 45), math.radians((i + 1) * 45)
+        out += [0x20000000 | col((150, 80, 0), k), xy(dx, dy), xy(dx + 7 * math.cos(a1), dy + 7 * math.sin(a1)), xy(dx + 7 * math.cos(a2), dy + 7 * math.sin(a2))]
+    # engraved text: bright edge one pixel lower, then the navy letters
+    for (u, v, w, h, x, y) in tex:
+        for (c, off) in ((NAVY, 0),):
+            m = tuple(min(255, int(ch * 128 / 248)) for ch in c)       # modulate white texels to this colour
+            out += [0x64000000 | col(m, k), xy(x, y + off), (u & 0xff) | ((v & 0xff) << 8), xy(w, h)]
+    return out
+
+
+def build(data_addr, sample):
+    """data_addr: where the stream itself will sit in RAM (the sound data goes right after it)."""
+    big = text_bitmap('PSXP', 54, 1.5)
+    small = text_bitmap('© SAMUEL ARTHER 2026', 21, 1.0)
+    # pack both into one texture (stacked), white texels where the letters are, 0 = see-through
+    tw = max(big.width, small.width)
+    tw += tw % 2                       # VRAM uploads go in pairs of pixels
+    assert tw <= 256, tw
+    th = big.height + small.height
+    tex = Image.new('L', (tw, th), 0)
+    tex.paste(big, (0, 0)); tex.paste(small, (0, big.height))
+    px = [rgb15(255, 255, 255) if tex.getpixel((x, y)) else 0 for y in range(th) for x in range(tw)]
+    words = [px[i] | (px[i + 1] << 16) for i in range(0, len(px), 2)]
+    # same spots as the classic screen: the name above the diamond, the credit below it
+    placed = [(0, 0, big.width, big.height, CX - big.width // 2, 98 - big.height),
+              (0, big.height, small.width, small.height, CX - small.width // 2, 388)]
+
+    stream = []
+    def gp1(v): stream.extend([0x40000000, v])
+    def gp0(ws): stream.extend([len(ws)] + ws)
+    def wait(n): stream.extend([0x80000000 | n])
+    gp1(0x00000000)                                   # reset GPU
+    gp1(0x08000027)                                   # 640x480 interlaced, NTSC, 15-bit
+    gp1(0x05000000)                                   # display starts at VRAM 0,0
+    gp1(0x06000000 | 0x260 | (0xC60 << 12))           # horizontal display range
+    gp1(0x07000000 | 0x10 | (0x100 << 10))            # vertical display range
+    gp0([0xA0000000, xy(TEX_X, TEX_Y), xy(tw, th)] + words)   # upload the letters
+    def w16(addr, v): stream.extend([0xC1000000, addr, v & 0xffff])
+    def w32(addr, v): stream.extend([0xC2000000, addr, v & 0xffffffff])
+    gp0(scene(0, placed)); gp1(0x03000000)           # black frame, then display on
+
+    # ---- sound: copy our boot sound into SPU RAM with DMA, then play it on voices 0 (left) and 1 (right)
+    SPU = 0x1F801C00
+    SPU_ADDR = 0x1000                                  # after the SPU's capture buffers
+    w16(0x1F801DAA, 0xC000)                           # SPU on, unmuted
+    w16(0x1F801D80, 0x3FFF); w16(0x1F801D82, 0x3FFF) # main volume
+    w16(0x1F801DA6, SPU_ADDR // 8)                    # where the transfer goes
+    w16(0x1F801DAA, 0xC020)                           # transfer mode: DMA write
+    w32(0x1F8010F0, 0x076D4321)                       # DMA control: switch channel 4 (SPU) on
+    stream.extend([0xC2000000, 0x1F8010C0, 0])        # DMA4 address (patched)
+    madr_at = len(stream) - 1
+    blocks = (len(sample) + 63) // 64
+    w32(0x1F8010C4, (blocks << 16) | 16)              # 16 words per block
+    w32(0x1F8010C8, 0x01000201)                       # start: RAM -> SPU, block mode
+    w16(0x1F801DAA, 0xC000)                           # transfer mode back to "stop"
+    for v, (vl, vr) in enumerate([(0x3FFF, 0), (0, 0x3FFF)]):
+        b = SPU + v * 16
+        w16(b + 0, vl); w16(b + 2, vr)
+        w16(b + 4, 0x0800)                            # pitch: 22050 Hz
+        w16(b + 6, SPU_ADDR // 8)                     # sample start
+        w16(b + 8, 0x000F); w16(b + 10, 0x1FC0)       # envelope: instant attack, hold full volume
+    w16(0x1F801D88, 0x0003)                           # key on voices 0 + 1
+
+    hold = SOUND_FRAMES - 80
+    frames = [i / 40 for i in range(41)] + [1.0] * hold + [1 - i / 40 for i in range(41)]
+    for k in frames:
+        gp0(scene(k, placed)); wait(1)
+    stream.append(0xC0000000)                         # end
+    stream[madr_at] = data_addr + 4 * len(stream)     # the sound sits right after the stream
+    return stream
+
+
+# ---------------- a tiny PS1 program that plays the command stream ----------------
+REG = {'zero': 0, 't0': 8, 't1': 9, 't2': 10, 't3': 11, 't4': 12, 't5': 13, 't6': 14, 't7': 15}
+
+def I(op, rs, rt, imm): return (op << 26) | (REG[rs] << 21) | (REG[rt] << 16) | (imm & 0xffff)
+def Rt(rs, rt, rd, sa, fn): return (REG[rs] << 21) | (REG[rt] << 16) | (REG[rd] << 11) | (sa << 6) | fn
+
+
+def program(data_addr):
+    # labels are word indexes; branches are patched below
+    code, labels, fix = [], {}, []
+    def L(n): labels[n] = len(code)
+    def beq(rs, rt, lab): fix.append((len(code), 'b', lab)); code.append(I(4, rs, rt, 0))
+    def j(lab): fix.append((len(code), 'j', lab)); code.append(2 << 26)
+    nop = 0
+    code.append(0x40806000)                                           # mtc0 zero, SR (interrupts off)
+    code.append(I(0x0f, 'zero', 't0', 0x1f80))                       # t0 = 0x1f800000
+    code.append(I(0x0f, 'zero', 't1', data_addr >> 16))
+    code.append(I(0x0d, 't1', 't1', data_addr & 0xffff))             # t1 = data
+    code.append(I(0x2b, 't0', 'zero', 0x1070))                        # I_STAT = 0: clear old interrupts
+    L('loop')
+    code.append(I(0x23, 't1', 't2', 0)); code.append(I(0x09, 't1', 't1', 4))
+    code.append(Rt('zero', 't2', 't3', 24, 0x02))                     # t3 = kind (top byte)
+    code.append(I(0x0f, 'zero', 't4', 0x00ff)); code.append(I(0x0d, 't4', 't4', 0xffff))
+    code.append(Rt('t2', 't4', 't5', 0, 0x24))                        # t5 = count
+    beq('t3', 'zero', 'gp0'); code.append(I(0x09, 'zero', 't6', 0x40))
+    beq('t3', 't6', 'gp1'); code.append(I(0x09, 'zero', 't6', 0x80))
+    beq('t3', 't6', 'wait'); code.append(I(0x09, 'zero', 't6', 0xC1))
+    beq('t3', 't6', 'w16'); code.append(I(0x09, 'zero', 't6', 0xC2))
+    beq('t3', 't6', 'w32'); code.append(nop)
+    L('end'); j('end'); code.append(nop)
+    L('gp0'); beq('t5', 'zero', 'loop'); code.append(nop)
+    code.append(I(0x23, 't1', 't7', 0)); code.append(I(0x09, 't1', 't1', 4))
+    code.append(I(0x2b, 't0', 't7', 0x1810)); code.append(I(0x09, 't5', 't5', 0xffff))
+    j('gp0'); code.append(nop)
+    L('gp1'); code.append(I(0x23, 't1', 't7', 0)); code.append(I(0x09, 't1', 't1', 4))
+    code.append(I(0x2b, 't0', 't7', 0x1814)); j('loop'); code.append(nop)
+    L('w16'); code.append(I(0x23, 't1', 't6', 0)); code.append(I(0x23, 't1', 't7', 4))
+    code.append(I(0x09, 't1', 't1', 8)); code.append(I(0x29, 't6', 't7', 0)); j('loop'); code.append(nop)
+    L('w32'); code.append(I(0x23, 't1', 't6', 0)); code.append(I(0x23, 't1', 't7', 4))
+    code.append(I(0x09, 't1', 't1', 8)); code.append(I(0x2b, 't6', 't7', 0)); j('loop'); code.append(nop)
+    L('wait'); beq('t5', 'zero', 'loop'); code.append(nop)
+    L('w1'); code.append(I(0x23, 't0', 't7', 0x1070)); code.append(nop)
+    code.append(I(0x0c, 't7', 't7', 1)); beq('t7', 'zero', 'w1'); code.append(nop)
+    code.append(I(0x09, 'zero', 't7', 0xfffe)); code.append(I(0x2b, 't0', 't7', 0x1070))  # ack vblank
+    code.append(I(0x09, 't5', 't5', 0xffff)); j('wait'); code.append(nop)
+    return code, labels, fix
+
+
+def make_exe(path):
+    base = 0x80010000
+    code, labels, fix = program(0)
+    data_addr = base + len(code) * 4
+    code, labels, fix = program(data_addr)
+    sample = open(SOUND_ADPCM, 'rb').read()
+    stream = build(data_addr, sample)
+    for at, kind, lab in fix:
+        if kind == 'b': code[at] |= (labels[lab] - at - 1) & 0xffff
+        else: code[at] |= ((base + labels[lab] * 4) >> 2) & 0x3ffffff
+    body = struct.pack('<%dI' % len(code), *code) + struct.pack('<%dI' % len(stream), *stream) + sample
+    body += b'\0' * (-len(body) % 0x800)
+    hdr = bytearray(0x800)
+    hdr[0:8] = b'PS-X EXE'
+    struct.pack_into('<IIII', hdr, 0x10, base, 0, base, len(body))
+    struct.pack_into('<II', hdr, 0x30, 0x801FFFF0, 0)
+    open(path, 'wb').write(bytes(hdr) + body)
+    print(f'{path}: {len(body)} bytes, {len(stream)} stream words')
+
+
+if __name__ == '__main__':
+    make_exe(sys.argv[1])
