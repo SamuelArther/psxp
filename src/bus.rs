@@ -43,6 +43,8 @@ pub struct Bus {
     pub pad: crate::pad::Sio0,
     /// The sound chip. Frontend: bus.spu.take_samples() for 44.1kHz stereo audio.
     pub spu: crate::spu::Spu,
+    /// The video decoder (FMVs). Fed by DMA0, emptied by DMA1.
+    pub mdec: crate::mdec::Mdec,
     // ---- DMA: moves blocks of memory between RAM and the other chips without the CPU ----
     pub dma_madr: [u32; 7],
     pub dma_bcr: [u32; 7],
@@ -72,6 +74,7 @@ impl Bus {
             cdrom: CdRom::new(),
             pad: crate::pad::Sio0::new(),
             spu: crate::spu::Spu::new(),
+            mdec: crate::mdec::Mdec::new(),
             dma_madr: [0; 7],
             dma_bcr: [0; 7],
             dma_chcr: [0; 7],
@@ -200,6 +203,7 @@ impl Bus {
             }
             0x1f80_1040..=0x1f80_105f => self.pad.read(p - 0x1f80_1040, size),
             0x1f80_1c00..=0x1f80_1fff => self.spu.read(p, size),
+            0x1f80_1820..=0x1f80_1827 => { let v = self.mdec.read(p & 4); self.mdec_dma(); v >> (8 * (p & 3)) }
             0x1f80_1810 => self.gpu.read(),
             0x1f80_1814 => self.gpu.status(),
             _ => {
@@ -220,7 +224,7 @@ impl Bus {
                 match p & 0xf {
                     0 => self.dma_madr[ch] = v & 0xff_ffff,
                     4 => self.dma_bcr[ch] = v,
-                    8 => { self.dma_chcr[ch] = v; self.dma_maybe_run(ch); }
+                    8 => { self.dma_chcr[ch] = v; if ch < 2 { self.mdec_dma(); } else { self.dma_maybe_run(ch); } }
                     _ => {}
                 }
             }
@@ -239,6 +243,7 @@ impl Bus {
             }
             0x1f80_1040..=0x1f80_105f => self.pad.write(p - 0x1f80_1040, v, size),
             0x1f80_1c00..=0x1f80_1fff => self.spu.write(p, v, size),
+            0x1f80_1820..=0x1f80_1827 => { self.mdec.write(p & 4, v); self.mdec_dma(); }
             0x1f80_1810 => self.gpu.gp0(v),
             0x1f80_1814 => self.gpu.gp1(v),
             // expansion region 2: the BIOS writes boot progress codes ("POST") here
@@ -259,6 +264,8 @@ impl Bus {
         if !enabled || !started { return; }
         // transfers happen instantly (faster than the real console, which games don't mind)
         match sync {
+            // MDEC DMAs wait on the MDEC, so they may stay running (see mdec_dma)
+            _ if ch < 2 => if !self.mdec_dma_step(ch) { return; },
             2 => self.dma_linked_list(ch),
             _ => self.dma_block(ch),
         }
@@ -267,6 +274,17 @@ impl Bus {
         if self.dicr & (1 << (16 + ch)) != 0 {
             self.dicr |= 1 << (24 + ch);
             self.update_dicr_master();
+        }
+    }
+
+    /// The MDEC's two DMAs wait on each other (squashed data in, pixels out): keep both
+    /// going until neither can move another word.
+    fn mdec_dma(&mut self) {
+        loop {
+            let before = self.mdec.moved;
+            self.dma_maybe_run(0);
+            self.dma_maybe_run(1);
+            if self.mdec.moved == before { break; }
         }
     }
 

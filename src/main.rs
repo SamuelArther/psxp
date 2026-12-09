@@ -6,6 +6,7 @@ mod disc;
 mod frontend;
 mod gte;
 mod gpu;
+mod mdec;
 mod pad;
 mod raster;
 mod spu;
