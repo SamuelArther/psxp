@@ -216,7 +216,9 @@ impl Bus {
             0x1f80_10f4 => {
                 // bits 24-30 are "done" flags: writing 1 clears them
                 let flags = (self.dicr & !(v & 0x7f00_0000)) & 0x7f00_0000;
-                self.dicr = (v & 0x00ff_803f) | flags;
+                // keep the master flag (bit 31) as it was so update_dicr_master only fires the
+                // interrupt when it really goes from off to on (the IRQ is edge-triggered)
+                self.dicr = (v & 0x00ff_803f) | flags | (self.dicr & 0x8000_0000);
                 self.update_dicr_master();
             }
             0x1f80_1100..=0x1f80_112f => self.timers.write(((p >> 4) & 3) as usize, p & 0xc, v),
