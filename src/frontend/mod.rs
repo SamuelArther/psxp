@@ -549,7 +549,8 @@ impl AudioSync {
 
 struct Options {
     target: Option<String>,
-    bios: std::path::PathBuf,
+    /// "builtin" (PSXP's own BIOS), a BIOS file, or None = the usual choice (see load_bios)
+    bios: Option<String>,
     /// keep the window invisible (testing / headless). Also means no speakers.
     hidden: bool,
     /// stop after this many frames
@@ -575,7 +576,7 @@ impl Options {
         let env = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
         let mut o = Options {
             target: None,
-            bios: env("PSXP_BIOS").map(Into::into).unwrap_or_else(crate::bios_path),
+            bios: env("PSXP_BIOS"),
             hidden: env_on("PSXP_HIDDEN"),
             frames: env("PSXP_FRAMES").and_then(|v| v.parse().ok()),
             dump: env("PSXP_DUMP").map(|v| parse_list(&v)).unwrap_or_default(),
@@ -593,7 +594,7 @@ impl Options {
                 "--uncapped" => o.uncapped = true,
                 "--mute" => o.mute = true,
                 "--stats" => o.stats = true,
-                "--bios" => o.bios = val()?.into(),
+                "--bios" => o.bios = Some(val()?),
                 "--frames" => o.frames = Some(val()?.parse().map_err(|_| "--frames needs a number")?),
                 "--dump" => o.dump = parse_list(&val()?),
                 "--dump-dir" => o.dump_dir = val()?.into(),
@@ -616,14 +617,13 @@ pub fn play(args: &[String]) {
     let o = match Options::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: psxp play [D: | game.cue | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios FILE]");
+            eprintln!("{e}\nusage: psxp play [D: | game.cue | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE]");
             std::process::exit(2);
         }
     };
-    let bios = match std::fs::read(&o.bios) {
-        Ok(b) if b.len() == crate::bus::BIOS_SIZE => b,
-        Ok(_) => { eprintln!("{} isn't a PS1 BIOS (it should be exactly 512 KB)", o.bios.display()); std::process::exit(1); }
-        Err(e) => { eprintln!("couldn't read the BIOS at {}: {e}", o.bios.display()); std::process::exit(1); }
+    let bios = match crate::load_bios(o.bios.as_deref()) {
+        Ok((b, name)) => { println!("[psxp] BIOS: {name}"); b }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     };
 
     // a PS-EXE starts after the BIOS boots; anything else is treated as a disc

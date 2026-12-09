@@ -1,0 +1,9 @@
+# Settings for building the BIOS for the PS1's CPU.
+[target.mipsel-sony-psx]
+rustflags = [
+    # Never touch the $gp register: it belongs to the game (game callbacks we call need it).
+    # -mgpopt (with no abicalls) makes LLVM reserve $gp; a threshold of 0 means nothing is ever addressed through it.
+    "-C", "target-feature=+noabicalls",
+    "-C", "llvm-args=-mgpopt",
+    "-C", "llvm-args=-mips-ssection-threshold=0",
+]

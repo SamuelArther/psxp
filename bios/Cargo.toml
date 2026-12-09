@@ -1,0 +1,19 @@
+[package]
+name = "psxp-bios"
+version = "1.0.0"
+edition = "2021"
+description = "PSXP BIOS: a from-scratch PlayStation BIOS (kernel + boot loader) for PSXperience"
+
+# this crate is built on its own (it's not part of the emulator's build)
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = true
+
+[profile.dev]
+opt-level = "s"
+panic = "abort"

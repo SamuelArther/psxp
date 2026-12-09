@@ -1,0 +1,9 @@
+[package]
+name = "mkrom"
+version = "1.0.0"
+edition = "2021"
+description = "Builds the PSXP BIOS and turns it into a 512 KB ROM image (psxp-bios.bin)"
+
+[workspace]
+
+[dependencies]

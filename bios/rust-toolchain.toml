@@ -1,0 +1,4 @@
+# The BIOS is built for the PS1's own CPU (mipsel-sony-psx), which needs Rust nightly.
+[toolchain]
+channel = "nightly"
+components = ["rust-src"]

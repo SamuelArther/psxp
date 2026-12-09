@@ -21,14 +21,44 @@ fn bios_path() -> PathBuf {
     PathBuf::from(home).join(".psxp").join("bios").join("scph5501.bin")
 }
 
+/// PSXP's own BIOS (built from bios/ in this repo), inside the emulator. Sony's BIOS
+/// can't be shared, so this is what runs when no real BIOS has been set up.
+pub const BUILTIN_BIOS: &[u8] = include_bytes!("../bios/psxp-bios.bin");
+
+/// Pick the BIOS: "builtin" = PSXP's own, a file path = that BIOS, nothing (or "default")
+/// = the real one at ~/.psxp/bios/scph5501.bin if it's there, otherwise PSXP's own.
+/// Returns the ROM and a name for it.
+pub fn load_bios(choice: Option<&str>) -> Result<(Vec<u8>, String), String> {
+    let builtin = || Ok((BUILTIN_BIOS.to_vec(), "PSXP BIOS (built in)".to_string()));
+    let path = match choice {
+        Some("builtin") | Some("psxp") => return builtin(),
+        None | Some("") | Some("default") => {
+            let p = bios_path();
+            if !p.exists() { return builtin(); }
+            p
+        }
+        Some(p) => PathBuf::from(p),
+    };
+    match std::fs::read(&path) {
+        Ok(b) if b.len() == bus::BIOS_SIZE => Ok((b, path.display().to_string())),
+        Ok(_) => Err(format!("{} isn't a PS1 BIOS (it should be exactly 512 KB)", path.display())),
+        Err(e) => Err(format!("couldn't read the BIOS at {}: {e}", path.display())),
+    }
+}
+
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:")); }
     if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
-    let path = args.get(1).map(PathBuf::from).unwrap_or_else(bios_path);
-    let bios = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) => { eprintln!("couldn't read the BIOS at {}: {e}", path.display()); std::process::exit(1); }
+    // psxp --bios builtin|FILE <n> ...  is the same as  psxp builtin|FILE <n> ...
+    if let Some(i) = args.iter().position(|a| a == "--bios") {
+        let choice = args.get(i + 1).cloned().unwrap_or_default();
+        args.drain(i..(i + 2).min(args.len()));
+        args.insert(1, choice);
+    }
+    let bios = match load_bios(args.get(1).map(|s| s.as_str())) {
+        Ok((b, name)) => { println!("[psxp] BIOS: {name}"); b }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     };
     let mut bus = Bus::new(bios);
     // optional: a PS-EXE to run once the BIOS has booted (test programs, homebrew)
@@ -50,9 +80,15 @@ fn main() {
     // ready to run a game (the moment it jumps to the shell at 0x80030000).
     let limit: u64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(100_000_000);
     let start = std::time::Instant::now();
+    // PSXP_BIOS_TRACE=1: list every BIOS function call (A0/B0/C0) on stderr
+    let bios_trace = std::env::var_os("PSXP_BIOS_TRACE").is_some();
     while cpu.cycles < limit {
         let pc = cpu.pc & 0x1fff_ffff;
         // BIOS functions are called by jumping to 0xA0/0xB0/0xC0 with the function number in t1
+        if bios_trace && (pc == 0xa0 || pc == 0xb0 || pc == 0xc0) && !(cpu.regs[9] == 0x3c || cpu.regs[9] == 0x3d) {
+            let r = &cpu.regs;
+            eprintln!("[bios] {:X}({:02X}h) a0={:08x} a1={:08x} a2={:08x} a3={:08x} ra={:08x} @{}", pc >> 4, r[9], r[4], r[5], r[6], r[7], r[31], cpu.cycles);
+        }
         if pc == 0xa0 && cpu.regs[9] == 0x3c || pc == 0xb0 && cpu.regs[9] == 0x3d {
             let c = cpu.regs[4] as u8 as char;
             print!("{c}");

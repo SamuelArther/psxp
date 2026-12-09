@@ -128,6 +128,9 @@ impl Cpu {
 
         // interrupts are taken before the instruction runs
         if self.sr & 1 != 0 && (self.sr & self.cause & 0xff00) != 0 {
+            // ...except a GTE command: the real chip finishes it anyway, and the BIOS's
+            // exception handler skips over it when it returns (so it doesn't run twice)
+            if ins >> 25 == 0x25 && !self.delay_slot && self.cop_usable(2) { self.gte.command(ins); }
             self.finish_loads();
             self.exception(Exception::Interrupt);
             return;
