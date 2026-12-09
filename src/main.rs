@@ -134,7 +134,10 @@ fn main() {
     // "psxp game.chd ..." (any disc image, .m3u, or a drive letter first): play it in the window
     // (the test runner's first argument is always a BIOS, never a disc)
     if args.len() >= 2 && disc::looks_like_disc(&args[1]) { return frontend::play(&args[1..]); }
-    let test_runner = args.iter().skip(1).any(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
+    // (a number right after --frames/--dump/... is that option's value, not a test-runner number)
+    let takes_value = |o: &str| matches!(o, "--frames" | "--dump" | "--dump-dir" | "--bios" | "--wav" | "--swap-disc");
+    let test_runner = args.iter().enumerate().skip(1).any(|(i, a)|
+        !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) && !takes_value(&args[i - 1]));
     if args.len() == 1 || (args[1].starts_with("--") && !test_runner) {
         let mut play_args = args[1..].to_vec();
         let names_a_game = {
