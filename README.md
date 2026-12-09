@@ -1,6 +1,6 @@
 # PSXP
 
-**PSXPerience**: a from-scratch PlayStation emulator by Samuel. Part of the same family as
+**PSXP (PSXperience)**: a from-scratch PlayStation emulator by Samuel. Part of the same family as
 [Sprite0](https://github.com/SamuelArther/Sprite0), the NES emulator.
 
 > Status: just getting started. Nothing runs yet.
