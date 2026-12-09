@@ -136,7 +136,7 @@ fn main() {
     // (the test runner's first argument is always a BIOS, never a disc)
     if args.len() >= 2 && disc::looks_like_disc(&args[1]) { return frontend::play(&args[1..]); }
     // (a number right after --frames/--dump/... is that option's value, not a test-runner number)
-    let takes_value = |o: &str| matches!(o, "--frames" | "--dump" | "--dump-dir" | "--bios" | "--wav" | "--swap-disc" | "--aspect");
+    let takes_value = |o: &str| matches!(o, "--frames" | "--dump" | "--dump-dir" | "--bios" | "--wav" | "--swap-disc" | "--aspect" | "--press");
     let test_runner = args.iter().enumerate().skip(1).any(|(i, a)|
         !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) && !takes_value(&args[i - 1]));
     if args.len() == 1 || (args[1].starts_with("--") && !test_runner) {
@@ -145,7 +145,7 @@ fn main() {
             let mut i = 0; let mut named = false;
             while i < play_args.len() {
                 let a = play_args[i].as_str();
-                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav" | "--swap-disc" | "--aspect") { i += 2; continue; }
+                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav" | "--swap-disc" | "--aspect" | "--press") { i += 2; continue; }
                 if !a.starts_with("--") { named = true; }
                 i += 1;
             }
@@ -179,6 +179,11 @@ fn main() {
         if let Err(e) = cdrom::insert(&mut bus.cdrom, a) { eprintln!("couldn't open the disc {a}: {e}"); std::process::exit(1); }
         println!("[psxp] disc inserted: {a}");
     }
+    // PSXP_DISC: a disc to have in the drive while a test program runs (cdrom tests)
+    if let Some(d) = std::env::var("PSXP_DISC").ok().filter(|d| !d.is_empty() && !is_disc) {
+        if let Err(e) = cdrom::insert(&mut bus.cdrom, &d) { eprintln!("couldn't open the disc {d}: {e}"); std::process::exit(1); }
+        println!("[psxp] disc inserted: {d}");
+    }
     let mut exe = third.filter(|_| !is_disc).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
     if exe.is_some() { note_fast_boot(&mut bus, &bios); }
     let mut cpu = Cpu::new();
@@ -196,17 +201,20 @@ fn main() {
             let r = &cpu.regs;
             eprintln!("[bios] {:X}({:02X}h) a0={:08x} a1={:08x} a2={:08x} a3={:08x} ra={:08x} @{}", pc >> 4, r[9], r[4], r[5], r[6], r[7], r[31], cpu.cycles);
         }
-        if pc == 0xa0 && cpu.regs[9] == 0x3c || pc == 0xb0 && cpu.regs[9] == 0x3d {
-            let c = cpu.regs[4] as u8 as char;
-            print!("{c}");
-            bus.tty.push(c);
-        }
+        let putchar = (pc == 0xa0 && cpu.regs[9] == 0x3c || pc == 0xb0 && cpu.regs[9] == 0x3d).then(|| cpu.regs[4] as u8 as char);
         if pc == 0x0003_0000 {
             println!("\n[psxp] BIOS finished booting after {} instructions", cpu.cycles);
             if let Some(e) = exe.take() { load_exe(&e, &mut cpu, &mut bus); }
         }
         // (the CPU tells the bus how many cycles each instruction took)
         cpu.step(&mut bus);
+        // Only count the character if the BIOS really got it: if an interrupt arrived just
+        // then, the CPU went to the interrupt handler instead and will come back to 0xA0
+        // later, and we'd see the same character twice.
+        if let Some(c) = putchar.filter(|_| !interrupted_at(&cpu, pc)) {
+            print!("{c}");
+            bus.tty.push(c);
+        }
     }
     if let Some(out) = args.get(4) {
         // Save the picture at the next vertical blank, once the GPU has finished what it was
@@ -232,6 +240,12 @@ fn main() {
 
 /// Load a PS-EXE (the PS1's program format) into RAM and jump to it, like the BIOS does
 /// after reading one off a disc.
+/// Did the instruction at `pc` get cut off by an exception (the CPU is at the exception
+/// handler now, and will return to `pc` afterwards)?
+pub fn interrupted_at(cpu: &Cpu, pc: u32) -> bool {
+    cpu.pc & 0x0fff_ffff == 0x80 && cpu.epc & 0x1fff_ffff == pc
+}
+
 fn load_exe(e: &[u8], cpu: &mut Cpu, bus: &mut Bus) {
     let w = |o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]);
     assert!(&e[0..8] == b"PS-X EXE", "not a PS-EXE");

@@ -591,17 +591,18 @@ impl Machine {
             if self.bus.gpu.frame != start { break; }
             let pc = self.cpu.pc & 0x1fff_ffff;
             // BIOS putchar (A(3Ch) / B(3Dh)): show what it prints, a line at a time
-            if pc == 0xa0 && self.cpu.regs[9] == 0x3c || pc == 0xb0 && self.cpu.regs[9] == 0x3d {
-                let c = self.cpu.regs[4] as u8 as char;
-                if c == '\n' { println!("[tty] {}", self.tty_line); self.tty_line.clear(); }
-                else if self.tty_line.len() < 200 { self.tty_line.push(c); }
-            }
+            let putchar = (pc == 0xa0 && self.cpu.regs[9] == 0x3c || pc == 0xb0 && self.cpu.regs[9] == 0x3d).then(|| self.cpu.regs[4] as u8 as char);
             // the BIOS jumps to its shell here when it's ready: that's when an EXE can start
             if pc == 0x0003_0000 {
                 if let Some(e) = self.exe.take() { crate::load_exe(&e, &mut self.cpu, &mut self.bus); }
             }
             // (the CPU tells the bus how many cycles each instruction took)
             self.cpu.step(&mut self.bus);
+            // (only if an interrupt didn't cut in first: see main.rs interrupted_at)
+            if let Some(c) = putchar.filter(|_| !crate::interrupted_at(&self.cpu, pc)) {
+                if c == '\n' { println!("[tty] {}", self.tty_line); self.tty_line.clear(); }
+                else if self.tty_line.len() < 200 { self.tty_line.push(c); }
+            }
         }
     }
 }
@@ -685,6 +686,9 @@ struct Options {
     native_aspect: bool,
     /// the game's name for save states (see game_key)
     game: String,
+    /// scripted presses for testing without a keyboard: at frame N, hold these buttons for
+    /// 6 frames, or press an F key ("600:start,900:cross+up,1500:F5")
+    press: Vec<(u64, String)>,
 }
 
 /// `--aspect 4:3` or `--aspect native` (also "tv" / "square" / "1:1")
@@ -717,6 +721,7 @@ impl Options {
             swap_at: env("PSXP_SWAP_DISC").map(|v| parse_list(&v)).unwrap_or_default(),
             native_aspect: match env("PSXP_ASPECT") { Some(v) => parse_aspect(&v)?, None => false },
             game: String::new(),
+            press: env("PSXP_PRESS").map(|v| parse_presses(&v)).unwrap_or_default(),
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -734,6 +739,7 @@ impl Options {
                 "--wav" => o.wav = Some(val()?.into()),
                 "--swap-disc" => o.swap_at = parse_list(&val()?),
                 "--aspect" => o.native_aspect = parse_aspect(&val()?)?,
+                "--press" => o.press = parse_presses(&val()?),
                 s if s.starts_with("--") => return Err(format!("unknown option {s}")),
                 s => o.target = Some(s.to_string()),
             }
@@ -741,6 +747,10 @@ impl Options {
         o.game = game_key(o.target.as_deref());
         Ok(o)
     }
+}
+
+fn parse_presses(s: &str) -> Vec<(u64, String)> {
+    s.split(',').filter_map(|e| { let (f, w) = e.split_once(':')?; Some((f.trim().parse().ok()?, w.trim().to_string())) }).collect()
 }
 
 fn parse_list(s: &str) -> Vec<u64> { s.split(',').filter_map(|x| x.trim().parse().ok()).collect() }
@@ -753,7 +763,7 @@ pub fn play(args: &[String]) {
     let o = match Options::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE] [--aspect 4:3|native]");
+            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE] [--aspect 4:3|native] [--press N:buttons|Fn,...]");
             std::process::exit(2);
         }
     };
@@ -833,6 +843,12 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
     'main: loop {
         events.clear();
         p.poll(&mut events);
+        // scripted F keys (--press 1500:F5)
+        for (f, w) in &o.press {
+            if *f == emulated {
+                if let Some(n) = w.strip_prefix(['F', 'f']).and_then(|n| n.parse().ok()) { events.push(Event::KeyDown { key: Key::F(n), alt: false }); }
+            }
+        }
         for e in &events {
             match *e {
                 Event::Quit | Event::KeyDown { key: Key::Escape, .. } => break 'main,
@@ -887,7 +903,11 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
         };
 
         for _ in 0..due {
-            let input = read_input(p, &mut pads);
+            let mut input = read_input(p, &mut pads);
+            // scripted buttons (--press 600:start): held for 6 frames
+            for (f, w) in &o.press {
+                if (*f..f + 6).contains(&emulated) { input[0].0 |= crate::pad::button::parse_list(w); }
+            }
             for (port, (b, s)) in input.iter().enumerate() { send_pad(&mut m.bus, port, *b, *s); }
             let t = Instant::now();
             m.run_frame();

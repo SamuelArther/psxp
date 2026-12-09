@@ -33,7 +33,7 @@ TESTS = [
     ('gte/test-all',           'gte/test-all/test-all.exe',                       'log', 200_000_000, None),
     ('spu/memory-transfer',    'spu/memory-transfer/memory-transfer.exe',         'log', 100_000_000, None),
     ('timers',                 'timers/timers.exe',                               'timers', 1_500_000_000, 0.10),
-    ('cdrom/timing',           'cdrom/timing/timing.exe',                         'timing', 1_500_000_000, 0.25),
+    ('cdrom/timing',           'cdrom/timing/timing.exe',                         'cdtiming', 1_500_000_000, 0.25),
     ('gpu/clipping',           'gpu/clipping/clipping.exe',                       'vram', 30_000_000, None),
     ('gpu/clut-cache',         'gpu/clut-cache/clut-cache.exe',                   'vram', 30_000_000, None),
     ('gpu/lines',              'gpu/lines/lines.exe',                             'vram', 29_000_000, None),  # (30M stops mid-frame)
@@ -116,6 +116,7 @@ def run_one(exe, bios, t):
     args = [exe, '--bios', REAL_BIOS if bios == 'real' else 'builtin', str(n), os.path.join(ROOT, 'tests', 'roms', path)]
     if kind == 'vram': args.append(ppm)
     env = dict(os.environ, PSXP_HIDDEN='1')
+    if name.startswith('cdrom/'): env['PSXP_DISC'] = test_disc()  # these need a disc in the drive
     try:
         r = subprocess.run(args, capture_output=True, env=env, timeout=900, cwd=ROOT)
         out = r.stdout.decode('utf-8', 'replace')
@@ -133,6 +134,9 @@ def run_one(exe, bios, t):
     if kind == 'timing':
         ok, why = close_enough(name, ours, ref, extra)
         return name, ok, why
+    if kind == 'cdtiming':
+        ok, why = cd_timing_match(ours, ref, extra)
+        return name, ok, why
     if kind == 'timers':
         ok, why = timers_match(ours, ref, extra)
         return name, ok, why
@@ -148,6 +152,72 @@ def run_one(exe, bios, t):
             return name, False, f'missing line {k+1}: want {want!r}, near {near!r}'
         i += 1
     return name, True, 'matches the real console'
+
+def test_disc():
+    """A plain data disc for the CD-ROM tests (they read sectors near the start, the data
+    doesn't matter): 1 minute of Mode 2 sectors, each with its real sync bytes and address
+    header, as a .cue/.bin. Made once, in tests/out."""
+    out = os.path.join(ROOT, 'tests', 'out', 'disc')
+    cue = os.path.join(out, 'blank.cue')
+    if os.path.exists(cue): return cue
+    os.makedirs(out, exist_ok=True)
+    bcd = lambda v: (v // 10) << 4 | v % 10
+    with open(os.path.join(out, 'blank.bin'), 'wb') as f:
+        for lba in range(4500):
+            a = lba + 150  # the first sector of the data track is at 00:02:00
+            sector = bytearray(2352)
+            sector[0:12] = b'\x00' + b'\xff' * 10 + b'\x00'
+            sector[12:16] = bytes([bcd(a // 4500), bcd(a // 75 % 60), bcd(a % 75), 2])
+            f.write(sector)
+    with open(cue, 'w') as f: f.write('FILE "blank.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
+    return cue
+
+def cd_timing_match(ours, ref, tol):
+    """cdrom/timing measures how long the drive takes to answer. A real drive is a little
+    computer with its own loop, so the same measurement comes out very differently each time:
+    in the capture, five identical 'ReadN ACK' measurements are 34232, 46168, 39920, 107216
+    and 113176. The real console itself would fail a number-by-number comparison against its
+    own capture, so we check what stays the same from run to run:
+      - 'min A, max B, average C' lines: our average within tol of C, and our min and max
+        inside the real range (A..B, widened by tol);
+      - the 'single-speed timing' and 'double-speed timing' rows: each measurement (Setloc
+        ACK, First Sector, ...) pooled over the rows of that speed: our average within tol of
+        the real average, and every one of ours inside the real range (widened by tol).
+    The words of every line must match exactly."""
+    shape = lambda l: re.sub(r'\s+', ' ', NUM.sub('#', l))
+    if len(ours) < len(ref): return False, f'only {len(ours)} of {len(ref)} lines'
+    for a, b in zip(ours, ref):
+        if shape(a) != shape(b): return False, f'line differs: {a!r} vs {b!r}'
+    worst, where = 0.0, ''
+    def check(what, mine, real, average=True):
+        nonlocal worst, where
+        avg = lambda v: sum(v) / len(v)
+        err = abs(avg(mine) - avg(real)) / avg(real) if average else 0
+        if err > worst: worst, where = err, what
+        lo, hi = min(real) * (1 - tol), max(real) * (1 + tol)
+        bad = [x for x in mine if not lo <= x <= hi]
+        if bad: return f'{what}: {bad[0]:.0f} is outside the real range {min(real):.0f}..{max(real):.0f}'
+        return None
+    pools = {}
+    for a, b in zip(ours, ref):
+        na, nb = [float(x) for x in NUM.findall(a)], [float(x) for x in NUM.findall(b)]
+        m = re.match(r'(.*?): min', b)
+        if m and 'average' in b:  # min, max, average (then 'over N runs')
+            why = check(m.group(1) + ' average', [na[2]], [nb[2]]) or check(m.group(1), na[:2], nb[:2], average=False)
+            if why: return False, why
+        elif 'timing:' in b:
+            speed = b.split(':')[0]
+            names = [n.strip() for n in re.findall(r'(?:^|,)\s*([A-Za-z ]+?)\s*=', b.split(':', 1)[1])]
+            # 'Remaining Sectors = min X max Y avg Z' holds three numbers
+            labels = []
+            for n in names: labels += [n + ' min', n + ' max', n + ' avg'] if n == 'Remaining Sectors' else [n]
+            for k, lab in enumerate(labels):
+                pools.setdefault((speed, lab), ([], []))
+                pools[(speed, lab)][0].append(na[k]); pools[(speed, lab)][1].append(nb[k])
+    for (speed, lab), (mine, real) in pools.items():
+        why = check(f'{speed} {lab}', mine, real)
+        if why: return False, why
+    return worst <= tol, f'worst average {worst*100:.1f}% off ({where})'
 
 def timers_match(ours, ref, tol):
     """The timers test samples counters while the TV picture is being drawn. Where in the TV

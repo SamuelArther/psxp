@@ -80,8 +80,15 @@ const PAD_ACK_DELAY: u32 = 340;
 /// Memory cards answer a bit slower: their interrupt shows up about 1500 cycles after the
 /// byte STARTED, and a byte at normal speed takes 1088, so about 410 after it ends.
 const CARD_ACK_DELAY: u32 = 410;
-/// How long /ACK stays low once it goes low (about 3 microseconds).
-const ACK_LOW_TIME: u32 = 100;
+/// How long /ACK stays low once it goes low: about 2 microseconds. (psx-spx says "at least
+/// 2 us, around 100 cycles". We use the short end because of a race we saw with Sony's own
+/// BIOS: while /ACK is low the interrupt flag can't be cleared, and when another interrupt
+/// (say the CD-ROM's) already has the CPU inside the BIOS's interrupt code, the BIOS gets to
+/// the memory card's "got it" only ~80 cycles after /ACK went low. With a 100-cycle pulse that
+/// "got it" was lost, the next byte never interrupted, and Spyro's memory card reads timed out
+/// every few dozen sectors. Real consoles don't do that, so the real pulse must be shorter
+/// than ~80 cycles.)
+const ACK_LOW_TIME: u32 = 68;
 
 /// Who is answering the console's bytes on the selected port right now.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

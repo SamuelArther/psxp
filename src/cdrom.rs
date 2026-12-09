@@ -24,11 +24,24 @@ const SECTOR_1X: i64 = CPU_HZ / 75;
 // how long the first answer (INT3, the "acknowledge") takes
 const ACK: i64 = 0xc4e1;
 const ACK_STOPPED: i64 = 0x5cf4;
+// These four come from the ps1-tests program cdrom/timing run on a real console
+// (tests/roms/cdrom/timing/psx.log): the drive is slower to answer some commands.
+/// Init: acknowledged after 69,456 to 93,696 cycles, 75,086 on average
+const INIT_ACK: i64 = 74_970;
+/// ReadN/ReadS: 34,000 to 131,000 cycles, about 75,000 on average
+const READ_ACK: i64 = 75_000;
+/// Pause while reading: 28,600 to 43,900 cycles, about 35,700 on average
+const PAUSE_ACK: i64 = 35_500;
 // second answers (INT2)
 const GETID_DONE: i64 = 0x4a00;
 const INIT_DONE: i64 = 0x13cce;
-const PAUSE_1X: i64 = 0x21181c;
-const PAUSE_2X: i64 = 0x10bd93;
+/// Init's second answer (measured like the ones above): 138,000 to 600,000 cycles after the
+/// first, 476,300 on average.
+const INIT_COMPLETE: i64 = 477_700;
+/// Pause while reading, until the drive has really stopped (measured like the ones above):
+/// about 1,012,000 cycles at normal speed and 1,037,000 at double speed.
+const PAUSE_1X: i64 = 1_015_400;
+const PAUSE_2X: i64 = 1_040_300;
 const PAUSE_PAUSED: i64 = 0x1df2;
 const STOP_1X: i64 = 0xd38aca;
 const STOP_2X: i64 = 0x18a6076;
@@ -336,7 +349,12 @@ impl CdRom {
         self.busy = true;
         let stopped = self.stat & STAT_MOTOR == 0;
         self.command_timer = if cmd == 0x01 && stopped { ACK_STOPPED } else { ACK };
-        if cmd == 0x0a { self.command_timer = ACK + 0x2000; } // Init takes a bit longer to even acknowledge
+        match cmd {
+            0x0a => self.command_timer = INIT_ACK,
+            0x06 | 0x1b => self.command_timer = READ_ACK,
+            0x09 if self.drive != Drive::Idle => self.command_timer = PAUSE_ACK,
+            _ => {}
+        }
         self.command = Some((cmd, params));
     }
 
@@ -420,7 +438,7 @@ impl CdRom {
                 self.mode = 0x20;
                 self.stat = if self.lid_open || self.disc.is_none() { STAT_SHELL_OPEN } else { STAT_MOTOR };
                 self.muted = false;
-                self.later(INIT_DONE, 2);
+                self.later(INIT_COMPLETE, 2);
                 a
             }
             0x0b => { self.muted = true; self.ok() }   // Mute
