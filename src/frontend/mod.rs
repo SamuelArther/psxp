@@ -595,6 +595,7 @@ impl Options {
                 "--mute" => o.mute = true,
                 "--stats" => o.stats = true,
                 "--bios" => o.bios = Some(val()?),
+                "--builtin" | "--psxp-bios" => o.bios = Some("builtin".into()),   // shortcut for --bios builtin
                 "--frames" => o.frames = Some(val()?.parse().map_err(|_| "--frames needs a number")?),
                 "--dump" => o.dump = parse_list(&val()?),
                 "--dump-dir" => o.dump_dir = val()?.into(),

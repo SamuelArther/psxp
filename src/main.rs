@@ -52,10 +52,26 @@ fn main() {
     if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
     // just "psxp" (nothing else): open the window and boot, like turning a PS1 on
     // (if there's a PS1 game in a CD drive, it goes in too)
-    if args.len() == 1 {
-        let found: Vec<String> = disc::find_ps1_disc().into_iter().collect();
-        if let Some(d) = found.first() { println!("[psxp] found a PlayStation disc in {d}"); }
-        return frontend::play(&found);
+    // (also "psxp --builtin", "psxp --mute" ...: only options, no game named = same thing)
+    if args.len() == 1 || args[1].starts_with("--") {
+        let mut play_args = args[1..].to_vec();
+        let names_a_game = {
+            let mut i = 0; let mut named = false;
+            while i < play_args.len() {
+                let a = play_args[i].as_str();
+                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav") { i += 2; continue; }
+                if !a.starts_with("--") { named = true; }
+                i += 1;
+            }
+            named
+        };
+        if !names_a_game {
+            if let Some(d) = disc::find_ps1_disc() {
+                println!("[psxp] found a PlayStation disc in {d}");
+                play_args.push(d);
+            }
+        }
+        return frontend::play(&play_args);
     }
     // psxp --bios builtin|FILE <n> ...  is the same as  psxp builtin|FILE <n> ...
     if let Some(i) = args.iter().position(|a| a == "--bios") {
