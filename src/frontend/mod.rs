@@ -586,11 +586,18 @@ impl Machine {
     /// Run until the GPU starts its next vertical blank: one TV frame.
     fn run_frame(&mut self) {
         let start = self.bus.gpu.frame;
+        // PSXP_BIOS_TRACE=1: list every BIOS function call (like the test runner does)
+        static TRACE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("PSXP_BIOS_TRACE").is_some());
+        let trace = *TRACE;
         // safety net: a frame is ~286,000 instructions, so this is way more than enough
         for _ in 0..4_000_000 {
             if self.bus.gpu.frame != start { break; }
             let pc = self.cpu.pc & 0x1fff_ffff;
             // BIOS putchar (A(3Ch) / B(3Dh)): show what it prints, a line at a time
+            if trace && (pc == 0xa0 || pc == 0xb0 || pc == 0xc0) && !(self.cpu.regs[9] == 0x3c || self.cpu.regs[9] == 0x3d) {
+                let r = &self.cpu.regs;
+                eprintln!("[bios] {:X}({:02X}h) a0={:08x} a1={:08x} a2={:08x} a3={:08x} ra={:08x} frame {}", pc >> 4, r[9], r[4], r[5], r[6], r[7], r[31], self.bus.gpu.frame);
+            }
             let putchar = (pc == 0xa0 && self.cpu.regs[9] == 0x3c || pc == 0xb0 && self.cpu.regs[9] == 0x3d).then(|| self.cpu.regs[4] as u8 as char);
             // the BIOS jumps to its shell here when it's ready: that's when an EXE can start
             if pc == 0x0003_0000 {

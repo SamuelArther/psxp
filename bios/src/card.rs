@@ -102,15 +102,18 @@ static mut LAST_CARD_EVENT: u32 = 0;
 fn slot_of(port: u32) -> u32 { (port >> 4) & 1 }
 
 /// B(4Fh) read_card_sector(port, sector, dst)
+/// (address 0 is fine: it's ordinary RAM, and games do pass it)
 pub extern "C" fn read_card_sector(port: u32, sector: u32, dst: u32) -> u32 {
-    if sector >= 1024 || dst == 0 { return 0; }
+    if sector >= 1024 { return 0; }
     let r = read_sector(slot_of(port), sector, dst);
     if sector < 16 { dir(slot_of(port)).valid = false; }
     finish(r)
 }
 /// B(4Eh) write_card_sector(port, sector, src)
+/// (Spyro writes the card's test sector 3Fh straight from address 0, whatever is there:
+/// the data doesn't matter, the write just tells the card "I've seen you")
 pub extern "C" fn write_card_sector(port: u32, sector: u32, src: u32) -> u32 {
-    if sector >= 1024 || src == 0 { return 0; }
+    if sector >= 1024 { return 0; }
     let r = write_sector(slot_of(port), sector, src);
     if sector < 16 { dir(slot_of(port)).valid = false; }
     finish(r)
