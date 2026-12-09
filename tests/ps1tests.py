@@ -36,7 +36,7 @@ TESTS = [
     ('cdrom/timing',           'cdrom/timing/timing.exe',                         'timing', 1_500_000_000, 0.25),
     ('gpu/clipping',           'gpu/clipping/clipping.exe',                       'vram', 30_000_000, None),
     ('gpu/clut-cache',         'gpu/clut-cache/clut-cache.exe',                   'vram', 30_000_000, None),
-    ('gpu/lines',              'gpu/lines/lines.exe',                             'vram', 30_000_000, None),
+    ('gpu/lines',              'gpu/lines/lines.exe',                             'vram', 29_000_000, None),  # (30M stops mid-frame)
     ('gpu/quad',               'gpu/quad/quad.exe',                               'vram', 30_000_000, None),
     ('gpu/rectangles',         'gpu/rectangles/rectangles.exe',                   'vram', 30_000_000, None),
     ('gpu/texture-flip',       'gpu/texture-flip/texture-flip.exe',               'vram', 30_000_000, None),
@@ -85,6 +85,14 @@ def compare_vram(name, ppm):
     d = ImageChops.difference(a, b).convert('L').point(lambda v: 255 if v > 8 else 0)
     if name == 'gpu/transparency':  # see gpucmp.py: only its drawn area is comparable
         d = d.crop((0, 0, 320, 240))
+    if name == 'gpu/lines':
+        # The two shaded polylines' last colour is never set by the test: it does 'sb zero' to
+        # the top byte of that word on its stack and leaves the other 3 bytes as whatever the
+        # program that loaded it left there (on the capture console: 0x6000C8). So the closing
+        # diagonal of each triangle (x - y = 10 and x - y = 70) can't be compared.
+        px = d.load()
+        for x0 in (150, 210):
+            for i in range(33): px[x0 + i, 140 + i] = 0
     n = sum(1 for v in d.get_flattened_data() if v)
     return n == 0, f'{n} pixels differ' if n else 'pixel-exact'
 

@@ -264,6 +264,7 @@ impl Gpu {
             match seg {
                 None => { self.cmd.clear(); self.polyline = false; }
                 Some((ca, pa, cb, pb)) => {
+                    if std::env::var_os("PSXP_TRACE_GPU").is_some() { eprintln!("gp0 poly {:08x} [{ca:08x}, {pa:08x}, {cb:08x}, {pb:08x}]", c[0]); }
                     let (a, b) = (self.line_vertex(ca, pa), self.line_vertex(cb, pb));
                     let st = self.state();
                     self.raster.line(&st, a, b, shaded, op & 0x02 != 0);
@@ -339,6 +340,8 @@ impl Gpu {
             }
             0xe1 => {
                 self.texpage = (c[0] & 0x3fff) as u16;
+                // bit 11 (textures off) only sticks if GP1(09h) allowed it (gpu/gp0-e1 test)
+                if !self.tex_disable_allowed { self.texpage &= !(1 << 11); }
                 self.rect_flip_x = c[0] & (1 << 12) != 0;
                 self.rect_flip_y = c[0] & (1 << 13) != 0;
             }
@@ -375,7 +378,10 @@ impl Gpu {
                 let w = c[i]; i += 1;
                 u = w as u8; tv = (w >> 8) as u8;
                 if k == 0 { clut = (w >> 16) as u16; }
-                if k == 1 { page = (self.texpage & !0x9ff) | ((w >> 16) as u16 & 0x9ff); }
+                if k == 1 {
+                    page = (self.texpage & !0x9ff) | ((w >> 16) as u16 & 0x9ff);
+                    if !self.tex_disable_allowed { page &= !(1 << 11); }
+                }
             }
             v[k] = Vertex { x, y, r: color as u8, g: (color >> 8) as u8, b: (color >> 16) as u8, u, v: tv };
         }

@@ -178,8 +178,12 @@ impl Raster {
 
         // Colors and texture coordinates change by a fixed amount per pixel step (a plane),
         // like the GPU's own step-by-step interpolation. Worked out once per triangle in
-        // fixed point (16 fraction bits), then just added up while walking the pixels.
-        const FB: i64 = 16;
+        // fixed point, then just added up while walking the pixels. The real GPU keeps only
+        // 12 fraction bits and chops the step DOWN (it never rounds it up), then starts half a
+        // step in. That's measured, not guessed: gpu/uv-interpolation draws a quad for every
+        // width 1-255 with U going 0 -> 1, and the place where the texture switches over
+        // only lands on the real console's pixel for every width with exactly these numbers.
+        const FB: i64 = 12;
         let plane = |pa: u8, pb: u8, pc: u8| -> (i64, i64) {
             let (da, db) = (pb as i64 - pa as i64, pc as i64 - pa as i64);
             let dx = (da * (c.y - a.y) as i64 - db * (b.y - a.y) as i64) << FB;
@@ -247,18 +251,77 @@ impl Raster {
     pub fn line(&mut self, st: &DrawState, a: Vertex, b: Vertex, shaded: bool, semi: bool) {
         let dx = b.x - a.x;
         let dy = b.y - a.y;
+        // the GPU skips lines that are too long
         if dx.abs() >= 1024 || dy.abs() >= 512 { return; }
-        let steps = dx.abs().max(dy.abs());
+        // One pixel per step along the longer direction (the "major" axis). The position is
+        // kept as a fixed-point number with 32 fraction bits, starting in the middle of the
+        // first pixel; each step adds the slope, rounded AWAY from zero so it never falls
+        // short. X starts a hair (1024/2^32) left of the middle. Together that decides which
+        // pixel a line picks when it is exactly halfway between two: a mostly-flat line moves
+        // to the next row as soon as it can, a mostly-upright line moves sideways as late as
+        // it can. That's what the real GPU draws (tested on every line of gpu/lines).
+        let steps = dx.abs().max(dy.abs()) as i64;
+        let slope = |d: i32| -> i64 {
+            if steps == 0 { return 0; }
+            let v = (d as i64) << 32;
+            if v >= 0 { (v + steps - 1) / steps } else { (v - (steps - 1)) / steps }
+        };
+        let (sx, sy) = (slope(dx), slope(dy));
+        let mut x = ((a.x as i64) << 32) + (1 << 31) - 1024;
+        let mut y = ((a.y as i64) << 32) + (1 << 31);
         let (cx1, cy1, cx2, cy2) = st.clip;
         for i in 0..=steps {
-            let t = |p: i32, q: i32| if steps == 0 { p } else { p + ((q - p) * i + steps / 2 * (q - p).signum()) / steps };
-            let x = if steps == 0 { a.x } else { a.x + (dx * i + if dx >= 0 { steps / 2 } else { -(steps / 2) }) / steps };
-            let y = if steps == 0 { a.y } else { a.y + (dy * i + if dy >= 0 { steps / 2 } else { -(steps / 2) }) / steps };
-            if x < cx1 || x > cx2 || y < cy1 || y > cy2 { continue; }
-            let rgb = if shaded {
-                (t(a.r as i32, b.r as i32), t(a.g as i32, b.g as i32), t(a.b as i32, b.b as i32))
-            } else { (a.r as i32, a.g as i32, a.b as i32) };
-            self.plot(st, x, y, rgb, None, semi, false, st.dither && shaded);
+            let (px, py) = ((x >> 32) as i32, (y >> 32) as i32);
+            x += sx;
+            y += sy;
+            if px < cx1 || px > cx2 || py < cy1 || py > cy2 { continue; }
+            let t = |p: u8, q: u8| -> i32 {
+                let (p, q) = (p as i64, q as i64);
+                if steps == 0 { p as i32 } else { (p + ((q - p) * i as i64 + if q >= p { steps / 2 } else { -(steps / 2) }) / steps) as i32 }
+            };
+            let rgb = if shaded { (t(a.r, b.r), t(a.g, b.g), t(a.b, b.b)) } else { (a.r as i32, a.g as i32, a.b as i32) };
+            self.plot(st, px, py, rgb, None, semi, false, st.dither && shaded);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st() -> DrawState {
+        DrawState { texpage: 0, tex_window: 0, clip: (0, 0, 1023, 511), mask_set: false, mask_check: false, dither: false }
+    }
+    fn v(x: i32, y: i32) -> Vertex { Vertex { x, y, ..Default::default() } }
+
+    /// Lines exactly halfway between two pixels: these spots come from the real console's
+    /// picture of gpu/lines (a mostly-upright line stays left, a mostly-flat one moves down).
+    #[test]
+    fn line_halfway_pixels_match_the_console() {
+        let mut r = Raster::new();
+        r.fill(0, 0, 1024, 512, 0x7fff);
+        r.line(&st(), v(174, 16), v(182, 96), false, false);
+        assert_eq!(r.vram_get(174, 21), 0, "upright line: x stays at 174 on row 21");
+        assert_eq!(r.vram_get(175, 21), 0x7fff);
+        r.line(&st(), v(16, 24), v(96, 25), false, false);
+        assert_eq!(r.vram_get(56, 25), 0, "flat line: moves down to row 25 at the halfway x");
+        assert_eq!(r.vram_get(56, 24), 0x7fff);
+    }
+
+    /// U interpolation with 12 fraction bits: a 241-wide quad with U 0->1 switches texel at
+    /// x=128 on the real console (a perfect calculation would switch at 121).
+    #[test]
+    fn uv_steps_have_12_fraction_bits() {
+        let mut r = Raster::new();
+        r.vram[512] = 0x001f; // texel u=0: red
+        r.vram[513] = 0x03e0; // texel u=1: green
+        let mut s = st();
+        s.texpage = 0x108; // page at x=512, 15-bit color
+        let t = |x, y, u| Vertex { x, y, u, r: 128, g: 128, b: 128, ..Default::default() };
+        let w = 241;
+        r.triangle(&s, [t(0, 10, 0), t(w, 10, 1), t(0, 11, 0)], Some(0), false, false, true);
+        r.triangle(&s, [t(w, 10, 1), t(0, 11, 0), t(w, 11, 1)], Some(0), false, false, true);
+        assert_eq!(r.vram_get(127, 10), 0x001f);
+        assert_eq!(r.vram_get(128, 10), 0x03e0);
     }
 }
