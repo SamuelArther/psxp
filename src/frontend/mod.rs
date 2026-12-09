@@ -609,6 +609,18 @@ struct Options {
     stats: bool,
     /// press F6 (swap discs) at these frame numbers (for testing without a keyboard)
     swap_at: Vec<u64>,
+    /// picture shape: false = like a real TV (4:3, the default), true = "native": every PS1
+    /// pixel square, so a 512x240 game looks twice as wide as it is tall. F7 flips it.
+    native_aspect: bool,
+}
+
+/// `--aspect 4:3` or `--aspect native` (also "tv" / "square" / "1:1")
+fn parse_aspect(v: &str) -> Result<bool, String> {
+    match v.to_ascii_lowercase().as_str() {
+        "4:3" | "tv" | "4/3" => Ok(false),
+        "native" | "square" | "1:1" | "pixel" | "pixels" => Ok(true),
+        _ => Err(format!("--aspect is 4:3 or native, not {v}")),
+    }
 }
 
 fn env_on(name: &str) -> bool { std::env::var(name).map(|v| !v.is_empty() && v != "0").unwrap_or(false) }
@@ -630,6 +642,7 @@ impl Options {
             mute: env_on("PSXP_MUTE"),
             stats: env_on("PSXP_STATS"),
             swap_at: env("PSXP_SWAP_DISC").map(|v| parse_list(&v)).unwrap_or_default(),
+            native_aspect: match env("PSXP_ASPECT") { Some(v) => parse_aspect(&v)?, None => false },
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -646,6 +659,7 @@ impl Options {
                 "--dump-dir" => o.dump_dir = val()?.into(),
                 "--wav" => o.wav = Some(val()?.into()),
                 "--swap-disc" => o.swap_at = parse_list(&val()?),
+                "--aspect" => o.native_aspect = parse_aspect(&val()?)?,
                 s if s.starts_with("--") => return Err(format!("unknown option {s}")),
                 s => o.target = Some(s.to_string()),
             }
@@ -664,7 +678,7 @@ pub fn play(args: &[String]) {
     let o = match Options::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE]");
+            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE] [--aspect 4:3|native]");
             std::process::exit(2);
         }
     };
@@ -737,6 +751,9 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
     let mut title_timer = Instant::now();
     let mut title_frames = 0u64;
     let (mut busy, mut worst) = (Duration::ZERO, Duration::ZERO); // time spent emulating (for --stats)
+    // picture shape (F7 flips it), and a note shown in the title bar for a moment after
+    let mut native = o.native_aspect;
+    let mut note: Option<(&str, Instant)> = None;
 
     'main: loop {
         events.clear();
@@ -750,6 +767,14 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
                 Event::KeyDown { key: Key::F(3), .. } => m.bus.pad.press_analog_button(0),
                 // F6: swap to the game's next disc (open the lid, change discs, close it)
                 Event::KeyDown { key: Key::F(6), .. } => m.swap_disc(),
+                // F7: TV-shaped picture (4:3) <-> native square pixels
+                Event::KeyDown { key: Key::F(7), .. } => {
+                    native = !native;
+                    let what = if native { "picture: native pixels (F7 = 4:3 TV shape)" } else { "picture: 4:3 TV shape (F7 = native pixels)" };
+                    println!("[psxp] {what}");
+                    p.set_title(&format!("{title}  - {what}"));
+                    note = Some((what, Instant::now()));
+                }
                 // F5 / F9: save states will go here (not built yet)
                 Event::KeyDown { key: Key::F(5), .. } | Event::KeyDown { key: Key::F(9), .. } => {}
                 _ => {}
@@ -814,6 +839,8 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
         m.cards.scan_sd(&mut m.bus);
         if due > 0 {
             display_frame(&m.bus.gpu, &mut frame);
+            // native: every PS1 pixel square (screenshots are always raw pixels either way)
+            if native && frame.height > 0 { frame.aspect = frame.width as f32 / frame.height as f32; }
             p.present(&frame);
             shown += 1;
         }
@@ -821,7 +848,10 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
         title_frames += due;
         if title_timer.elapsed() >= Duration::from_secs(1) {
             let fps = title_frames as f64 / title_timer.elapsed().as_secs_f64();
-            p.set_title(&format!("{title}  ({fps:.1} fps)"));
+            match note {
+                Some((what, t)) if t.elapsed() < Duration::from_secs(3) => p.set_title(&format!("{title}  ({fps:.1} fps) - {what}")),
+                _ => { note = None; p.set_title(&format!("{title}  ({fps:.1} fps)")); }
+            }
             if o.stats {
                 let pct = busy.as_secs_f64() / title_timer.elapsed().as_secs_f64() * 100.0;
                 println!("[psxp] frame {emulated}: {fps:.1} fps, emulating {pct:.0}% of the time, slowest frame {:.1} ms", worst.as_secs_f64() * 1000.0);

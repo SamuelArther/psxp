@@ -18,6 +18,32 @@ The same rules as Sprite0: our own code, accuracy proven by testing, and stable 
 - **Memory cards and save states.**
 - Xbox controllers, fullscreen, and a picture that looks like it did on a TV.
 
+## Playing
+
+```
+psxp                      play the PS1 disc in your CD drive (if there is one)
+psxp game.cue             or a disc image: .cue/.bin, .iso, .chd, .pbp, .m3u
+psxp game.exe             or a PS1 program
+```
+
+Options: `--aspect 4:3|native`, `--bios builtin|FILE`, `--hidden`, `--frames N`, `--dump N,N`,
+`--dump-dir DIR`, `--wav FILE`, `--mute`, `--uncapped`, `--stats`.
+
+**Picture shape.** `--aspect 4:3` (the default) shows the picture the shape a TV did, so every game
+fills a 4:3 screen and its pixels get squished or stretched to fit. `--aspect native` makes every PS1
+pixel square instead ("non-squish"): Spyro's 512x240 picture shows up twice as wide as it is tall.
+Press **F7** in the window to flip between the two. Screenshots from `--dump` are always the raw
+pixels, whichever you pick.
+
+| Key | What it does |
+| --- | --- |
+| F2 | Reset |
+| F3 | The controller's ANALOG button |
+| F6 | Swap to the game's next disc |
+| F7 | Picture shape: 4:3 TV / native pixels |
+| F11 or Alt+Enter | Fullscreen |
+| Esc | Quit |
+
 ## What has to be built
 
 | Part | What it is |

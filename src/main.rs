@@ -135,7 +135,7 @@ fn main() {
     // (the test runner's first argument is always a BIOS, never a disc)
     if args.len() >= 2 && disc::looks_like_disc(&args[1]) { return frontend::play(&args[1..]); }
     // (a number right after --frames/--dump/... is that option's value, not a test-runner number)
-    let takes_value = |o: &str| matches!(o, "--frames" | "--dump" | "--dump-dir" | "--bios" | "--wav" | "--swap-disc");
+    let takes_value = |o: &str| matches!(o, "--frames" | "--dump" | "--dump-dir" | "--bios" | "--wav" | "--swap-disc" | "--aspect");
     let test_runner = args.iter().enumerate().skip(1).any(|(i, a)|
         !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()) && !takes_value(&args[i - 1]));
     if args.len() == 1 || (args[1].starts_with("--") && !test_runner) {
@@ -144,7 +144,7 @@ fn main() {
             let mut i = 0; let mut named = false;
             while i < play_args.len() {
                 let a = play_args[i].as_str();
-                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav" | "--swap-disc") { i += 2; continue; }
+                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav" | "--swap-disc" | "--aspect") { i += 2; continue; }
                 if !a.starts_with("--") { named = true; }
                 i += 1;
             }
