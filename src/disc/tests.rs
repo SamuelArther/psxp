@@ -132,3 +132,35 @@ fn m3u_lists_the_discs() {
     assert_eq!(volume_id(&mut *d2).as_deref(), Some("PSXP_TEST_DISC_2"));
     assert!(looks_like_disc(&p(&d, "game.m3u")) && looks_like_disc(&p(&d, "test_cdlz.chd")) && looks_like_disc(&p(&d, "test.iso")));
 }
+
+/// Rebuild the EDC/ECC of every sector of a real pressed disc's raw dump and check we get
+/// exactly what the factory wrote:  PSXP_REAL_BIN=game.bin cargo test real_disc
+#[test]
+fn rebuilt_edc_ecc_match_a_real_disc() {
+    let Some(path) = std::env::var_os("PSXP_REAL_BIN") else { eprintln!("(PSXP_REAL_BIN not set: skipping)"); return };
+    use std::io::Read;
+    let mut f = std::io::BufReader::new(std::fs::File::open(path).unwrap());
+    let mut s = [0u8; RAW_SECTOR];
+    let (mut lba, mut form1, mut form2, mut mode1) = (0u32, 0u32, 0u32, 0u32);
+    let mut bad = Vec::new();
+    while f.read_exact(&mut s).is_ok() {
+        let sub = [s[16], s[17], s[18], s[19]];
+        let rebuilt = match s[15] {
+            1 => { mode1 += 1; Some(sector::mode1(lba, &s[16..2064])) }
+            2 if sub[2] & 0x20 == 0 => { form1 += 1; Some(sector::mode2_form1(lba, sub, &s[24..2072])) }
+            2 => {
+                form2 += 1;
+                // Form 2's EDC is optional (0 = none)
+                let stored = u32::from_le_bytes(s[2348..2352].try_into().unwrap());
+                let mine = sector::mode2_form2(lba, sub, &s[24..2348]);
+                if stored != 0 && mine[..] != s[..] { bad.push(lba); }
+                None
+            }
+            _ => None,
+        };
+        if let Some(r) = rebuilt { if r[..] != s[..] { bad.push(lba); } }
+        lba += 1;
+    }
+    eprintln!("{lba} sectors: {mode1} Mode 1, {form1} Form 1, {form2} Form 2; {} differ {:?}", bad.len(), &bad[..bad.len().min(10)]);
+    assert!(bad.is_empty());
+}

@@ -6,9 +6,10 @@
         audio tracks with pregaps), then writes it as .cue/.bin, .iso, .chd (every codec,
         v3/v4/v5, parent/child), .pbp (one and two discs), and .m3u.
 
-    python -I tests/mkdiscs.py convert GAME.cue OUTDIR
-        Converts a .cue/.bin you made yourself into .chd and .pbp (for checking PSXP
-        against a real game).
+    python -I tests/mkdiscs.py convert GAME.cue OUTDIR [pbp | iso | CODECS]
+        Converts a .cue/.bin you made yourself into .pbp, .iso, or a .chd squeezed with
+        CODECS (comma-separated, default cdlz,cdzl,cdfl), for checking PSXP against a
+        real game.
 
 The compressors are Python's zlib and lzma, the "zstandard" package, and ffmpeg's FLAC
 encoder: none of them is PSXP's code, so these files check PSXP's decoders against other
@@ -16,6 +17,7 @@ people's encoders. The container layouts (CHD map, PBP index) follow the publish
 format descriptions. Needs a Python with "zstandard" (Blender's bundled Python has it)
 and ffmpeg on the PATH.
 """
+import binascii
 import hashlib
 import heapq
 import lzma
@@ -349,13 +351,8 @@ def crc16_flac(d):
     return c
 
 
-def crc16(d):  # CHD v5's CRC-16 (CCITT, start 0xFFFF)
-    c = 0xFFFF
-    for b in d:
-        c ^= b << 8
-        for _ in range(8):
-            c = ((c << 1) ^ 0x1021) & 0xFFFF if c & 0x8000 else (c << 1) & 0xFFFF
-    return c
+def crc16(d):  # CHD v5's CRC-16 (CCITT: polynomial 0x1021, start 0xFFFF)
+    return binascii.crc_hqx(d, 0xFFFF)
 
 
 # =========================================================================================
@@ -595,13 +592,16 @@ def write_metadata(f, metas, kind=b"CHT2"):
     return first if metas else 0
 
 
-def write_chd_v5(path, frames, metas, codecs, parent=None, fph=8):
+def write_chd_v5(path, frames, metas, codecs, parent=None, fph=8, consume=False):
     hb, unit = fph * FRAME, FRAME
     data = b"".join(frames)
+    if consume:
+        frames.clear()  # (a whole CD is big: don't keep two copies)
     logical = len(data)
     nh = -(-logical // hb)
     data = data.ljust(nh * hb, b"\0")
-    hunks = [data[i * hb:(i + 1) * hb] for i in range(nh)]
+    view = memoryview(data)
+    hunks = [view[i * hb:(i + 1) * hb] for i in range(nh)]
     funcs = []
     flac_cache = {}
     for c in codecs:
@@ -887,16 +887,27 @@ def make(out, exe):
     print("done:", out)
 
 
-def convert(cue, out):
+def convert(cue, out, what):
+    """what: "pbp", "iso", or a comma-separated CHD codec list like "cdlz,cdzl,cdfl" """
     os.makedirs(out, exist_ok=True)
     read, n, tracks = read_cue(cue)
     name = os.path.splitext(os.path.basename(cue))[0]
-    fr, meta = chd_frames(read, tracks)
-    codecs = ["cdlz", "cdzl"] + (["cdfl"] if any(t["kind"] == "AUDIO" for t in tracks) else [])
-    print("writing", name + ".chd", "(" + "/".join(codecs) + ") ...")
-    write_chd_v5(os.path.join(out, name + ".chd"), fr, meta, codecs)
-    print("writing", name + ".pbp ...")
-    write_pbp(os.path.join(out, name + ".pbp"), [(read, n, tracks)], name)
+    if what == "pbp":
+        print("writing", name + ".pbp ...")
+        write_pbp(os.path.join(out, name + ".pbp"), [(read, n, tracks)], name)
+    elif what == "iso":
+        # just the 2048 data bytes of each sector of the first (data) track
+        print("writing", name + ".iso ...")
+        with open(os.path.join(out, name + ".iso"), "wb") as f:
+            for lba in range(tracks[0]["end"]):
+                s = read(lba)
+                f.write(s[16:2064] if s[15] == 1 else s[24:2072])
+    else:
+        codecs = what.split(",")
+        fr, meta = chd_frames(read, tracks)
+        path = os.path.join(out, name + "_" + "_".join(codecs) + ".chd")
+        print("writing", path, "...")
+        write_chd_v5(path, fr, meta, codecs, consume=True)
     print("done")
 
 
@@ -905,7 +916,7 @@ if __name__ == "__main__":
         if not zstandard:
             raise SystemExit("needs the 'zstandard' package (Blender's Python has it)")
         make(sys.argv[2], open(sys.argv[3], "rb").read() if len(sys.argv) > 3 else None)
-    elif len(sys.argv) == 4 and sys.argv[1] == "convert":
-        convert(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) in (4, 5) and sys.argv[1] == "convert":
+        convert(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else "cdlz,cdzl,cdfl")
     else:
         print(__doc__)
