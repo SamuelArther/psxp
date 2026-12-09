@@ -107,7 +107,7 @@ BIOS and with ours (it only reads the real drive between 10:00 and 23:00: drives
 
 PSXP comes with its own BIOS, written from scratch (`bios/`), so it runs without one. If you
 put the one from your own console in `~/.psxp/bios/` PSXP uses that instead (`--bios builtin`
-picks ours anyway).
+picks ours anyway). How it was made clean-room: [CLEANROOM.md](CLEANROOM.md).
 
 ## How it's made
 
