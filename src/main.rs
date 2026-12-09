@@ -5,6 +5,7 @@ mod cpu;
 mod disc;
 mod gte;
 mod gpu;
+mod pad;
 mod raster;
 mod timers;
 

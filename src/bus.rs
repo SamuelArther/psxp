@@ -39,6 +39,8 @@ pub struct Bus {
     pub gpu: Gpu,
     pub timers: Timers,
     pub cdrom: CdRom,
+    /// Controller + memory card ports (SIO0). Frontend: bus.pad.set_buttons(...) etc.
+    pub pad: crate::pad::Sio0,
     // ---- DMA: moves blocks of memory between RAM and the other chips without the CPU ----
     pub dma_madr: [u32; 7],
     pub dma_bcr: [u32; 7],
@@ -66,6 +68,7 @@ impl Bus {
             gpu: Gpu::new(),
             timers: Timers::default(),
             cdrom: CdRom::new(),
+            pad: crate::pad::Sio0::new(),
             dma_madr: [0; 7],
             dma_bcr: [0; 7],
             dma_chcr: [0; 7],
@@ -166,6 +169,7 @@ impl Bus {
         let t = self.timers.tick(cycles, dots, hblanks);
         for n in 0..3 { if t & (1 << n) != 0 { self.irq(4 + n); } }
         if self.cdrom.tick(cycles) { self.irq(2); }
+        if self.pad.tick(cycles) { self.irq(7); }
     }
 
     pub fn irq(&mut self, n: u32) { self.irq_stat |= 1 << n; }
@@ -188,6 +192,7 @@ impl Bus {
                 for i in 0..size { v |= (self.cdrom.read((p + i) & 3) as u32) << (8 * i); }
                 v
             }
+            0x1f80_1040..=0x1f80_105f => self.pad.read(p - 0x1f80_1040, size),
             0x1f80_1810 => self.gpu.read(),
             0x1f80_1814 => self.gpu.status(),
             _ => {
@@ -225,6 +230,7 @@ impl Bus {
             0x1f80_1800..=0x1f80_1803 => {
                 for i in 0..size { self.cdrom.write((p + i) & 3, (v >> (8 * i)) as u8); }
             }
+            0x1f80_1040..=0x1f80_105f => self.pad.write(p - 0x1f80_1040, v, size),
             0x1f80_1810 => self.gpu.gp0(v),
             0x1f80_1814 => self.gpu.gp1(v),
             // expansion region 2: the BIOS writes boot progress codes ("POST") here
