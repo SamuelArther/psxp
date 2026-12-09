@@ -16,6 +16,8 @@ pub enum Exception {
     Interrupt = 0x0,
     LoadAddressError = 0x4,
     StoreAddressError = 0x5,
+    /// The CPU tried to fetch an instruction from somewhere that can't give it one.
+    BusErrorInstruction = 0x6,
     Syscall = 0x8,
     Break = 0x9,
     ReservedInstruction = 0xa,
@@ -120,6 +122,17 @@ impl Cpu {
             self.badvaddr = self.current_pc;
             self.finish_loads();
             self.exception(Exception::LoadAddressError);
+            return;
+        }
+        // Running code from the scratchpad is a bus error: it sits on the CPU's data side
+        // only, the instruction side can't reach it. A real console also refuses to run code
+        // from the interrupt controller and the MDEC, but happily runs code stored in the
+        // sound chip's or the DMA controller's registers (measured by the ps1-tests program
+        // cpu/code-in-io, which stores "jr ra; nop" in each and jumps there).
+        let p = crate::bus::physical(self.current_pc);
+        if (0x1f80_0000..=0x1f80_03ff).contains(&p) || (0x1f80_1070..=0x1f80_107f).contains(&p) || (0x1f80_1820..=0x1f80_182f).contains(&p) {
+            self.finish_loads();
+            self.exception(Exception::BusErrorInstruction);
             return;
         }
         let ins = bus.read32(self.current_pc);
@@ -337,8 +350,10 @@ impl Cpu {
                 if self.sr & (1 << 16) != 0 { return; } // cache isolated: writes go to the cache, not memory
                 let v = self.reg(rt);
                 match op {
-                    0x28 => bus.write8(addr, v as u8),
-                    0x29 => bus.write16(addr, v as u16),
+                    // SB/SH hand over the whole register: the CPU puts all 32 bits on the
+                    // data bus, and some I/O chips take more than the 8 or 16 bits asked for
+                    0x28 => bus.store(addr, v, 1),
+                    0x29 => bus.store(addr, v, 2),
                     _ => bus.write32(addr, v),
                 }
             }

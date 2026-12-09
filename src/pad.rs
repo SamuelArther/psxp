@@ -696,6 +696,11 @@ impl Sio0 {
             let b = (v >> (8 * k)) as u8 as u16;
             *h = if a & 1 == 0 { (*h & 0xff00) | b } else { (*h & 0x00ff) | b << 8 };
         }
+        // SIO_MODE only has 8 bits. In SIO_CTRL, bit 4 (acknowledge) and bit 6 (reset) are
+        // buttons, not settings: they never stay set, and reset clears the whole register.
+        self.sio1[4] &= 0x00ff;
+        if self.sio1[5] & 0x40 != 0 { self.sio1[5] = 0; }
+        self.sio1[5] &= !0x0010;
     }
 }
 

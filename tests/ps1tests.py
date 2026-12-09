@@ -1,0 +1,159 @@
+# Run the ps1-tests suite (tests/roms) headless and score PSXP against real hardware.
+#
+#   python tests/ps1tests.py [--bios real|builtin|both] [--exe target-fin/release/psxp.exe] [names...]
+#
+# Every test is a PS-EXE that real-hardware results ship with:
+#   - "log" tests print text; we compare our TTY output with their psx.log line by line.
+#   - "vram" tests draw a picture; we compare our VRAM with their vram.png (like gpucmp.py).
+#   - "timing" tests print measured times. A real console never gives exactly the same number
+#     twice (the CD drive's motor, the TV signal and the CPU are not locked together), so those
+#     numbers only have to be close: each one within the tolerance listed below.
+# Nothing ever opens a window: the runner mode of psxp never does, and PSXP_HIDDEN=1 is set too.
+import os, re, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REAL_BIOS = os.path.join(os.path.expanduser('~'), '.psxp', 'bios', 'scph5501.bin')
+
+# name, exe (under tests/roms), kind, instructions to run, extra
+#   kind: log | vram | timing
+#   timing extra = relative tolerance (0.05 = every number within 5% of the real console's)
+TESTS = [
+    ('cpu/access-time',        'cpu/access-time/access-time.exe',                 'timing', 60_000_000, 0.10),
+    ('cpu/code-in-io',         'cpu/code-in-io/code-in-io.exe',                   'log', 60_000_000, None),
+    ('cpu/cop',                'cpu/cop/cop.exe',                                 'log', 60_000_000, None),
+    ('cpu/io-access-bitwidth', 'cpu/io-access-bitwidth/io-access-bitwidth.exe',   'log', 100_000_000, None),
+    ('dma/chain-looping',      'dma/chain-looping/chain-looping.exe',             'log', 60_000_000, None),
+    ('dma/chopping',           'dma/chopping/chopping.exe',                       'log', 100_000_000, None),
+    ('dma/dpcr',               'dma/dpcr/dpcr.exe',                               'log', 60_000_000, None),
+    ('dma/otc-test',           'dma/otc-test/otc-test.exe',                       'log', 60_000_000, None),
+    ('gpu/bandwidth',          'gpu/bandwidth/bandwidth.exe',                     'timing', 900_000_000, 0.10),
+    ('gpu/gp0-e1',             'gpu/gp0-e1/gp0-e1.exe',                           'log', 60_000_000, None),
+    ('gpu/mask-bit',           'gpu/mask-bit/mask-bit.exe',                       'log', 60_000_000, None),
+    ('gte/test-all',           'gte/test-all/test-all.exe',                       'log', 200_000_000, None),
+    ('spu/memory-transfer',    'spu/memory-transfer/memory-transfer.exe',         'log', 100_000_000, None),
+    ('timers',                 'timers/timers.exe',                               'timing', 1_500_000_000, 0.10),
+    ('cdrom/timing',           'cdrom/timing/timing.exe',                         'timing', 1_500_000_000, 0.25),
+    ('gpu/clipping',           'gpu/clipping/clipping.exe',                       'vram', 30_000_000, None),
+    ('gpu/clut-cache',         'gpu/clut-cache/clut-cache.exe',                   'vram', 30_000_000, None),
+    ('gpu/lines',              'gpu/lines/lines.exe',                             'vram', 30_000_000, None),
+    ('gpu/quad',               'gpu/quad/quad.exe',                               'vram', 30_000_000, None),
+    ('gpu/rectangles',         'gpu/rectangles/rectangles.exe',                   'vram', 30_000_000, None),
+    ('gpu/texture-flip',       'gpu/texture-flip/texture-flip.exe',               'vram', 30_000_000, None),
+    ('gpu/texture-overflow',   'gpu/texture-overflow/texture-overflow.exe',       'vram', 30_000_000, None),
+    ('gpu/transparency',       'gpu/transparency/transparency.exe',               'vram', 30_000_000, None),
+    ('gpu/triangle',           'gpu/triangle/triangle.exe',                       'vram', 30_000_000, None),
+    ('gpu/uv-interpolation',   'gpu/uv-interpolation/uv-interpolation.exe',       'vram', 30_000_000, None),
+    ('gpu/vram-to-vram-overlap', 'gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe', 'vram', 30_000_000, None),
+]
+
+def tidy(text):
+    """The lines a test printed, without our own [psxp] notes, the PsyQ ResetGraph chatter
+    (some captures have it, some don't), blank lines and trailing spaces."""
+    out = []
+    for l in text.replace('\r', '').split('\n'):
+        l = l.rstrip()
+        if l.startswith('% ') or l == '%': l = l[2:]  # some captures prefix every line with '% '
+        if not l or l.startswith('[psxp]') or l.startswith('ResetGraph:'): continue
+        out.append(l)
+    return out
+
+def program_output(stdout):
+    """Only what the test program printed (everything after the EXE started)."""
+    i = stdout.find('[psxp] running EXE')
+    return stdout[i:] if i >= 0 else ''
+
+NUM = re.compile(r'-?\d+(?:\.\d+)?')
+
+def close_enough(ours, ref, tol):
+    """Same words, and every number within tol (relative) of the real one. Returns (ok, worst)."""
+    if len(ours) < len(ref): return False, f'only {len(ours)} of {len(ref)} lines'
+    worst, where = 0.0, ''
+    for a, b in zip(ours, ref):
+        if NUM.sub('#', a) != NUM.sub('#', b): return False, f'line differs: {a!r} vs {b!r}'
+        for x, y in zip(NUM.findall(a), NUM.findall(b)):
+            x, y = float(x), float(y)
+            err = abs(x - y) / max(abs(y), 1.0)
+            if err > worst: worst, where = err, b
+    return worst <= tol, f'worst {worst*100:.1f}% off ({where[:60]})'
+
+def compare_vram(name, ppm):
+    from PIL import Image, ImageChops
+    a = Image.open(ppm).convert('RGB')
+    b = Image.open(os.path.join(ROOT, 'tests', 'roms', name, 'vram.png')).convert('RGB')
+    if a.size != b.size: b = b.resize(a.size)
+    d = ImageChops.difference(a, b).convert('L').point(lambda v: 255 if v > 8 else 0)
+    if name == 'gpu/transparency':  # see gpucmp.py: only its drawn area is comparable
+        d = d.crop((0, 0, 320, 240))
+    n = sum(1 for v in d.get_flattened_data() if v)
+    return n == 0, f'{n} pixels differ' if n else 'pixel-exact'
+
+def run_one(exe, bios, t):
+    name, path, kind, n, extra = t
+    ppm = os.path.join(ROOT, 'tests', 'out', name.replace('/', '-') + ('' if bios == 'real' else '-builtin') + '.ppm')
+    args = [exe, '--bios', REAL_BIOS if bios == 'real' else 'builtin', str(n), os.path.join(ROOT, 'tests', 'roms', path)]
+    if kind == 'vram': args.append(ppm)
+    env = dict(os.environ, PSXP_HIDDEN='1')
+    try:
+        r = subprocess.run(args, capture_output=True, env=env, timeout=900, cwd=ROOT)
+        out = r.stdout.decode('utf-8', 'replace')
+    except subprocess.TimeoutExpired:
+        return name, False, 'timed out'
+    log_dir = os.path.join(ROOT, 'tests', 'out', 'ps1tests-' + bios)
+    os.makedirs(log_dir, exist_ok=True)
+    with open(os.path.join(log_dir, name.replace('/', '-') + '.log'), 'w', encoding='utf-8') as f: f.write(out)
+    if kind == 'vram':
+        if not os.path.exists(ppm): return name, False, 'no VRAM dump'
+        ok, why = compare_vram(name, ppm)
+        return name, ok, why
+    ref = tidy(open(os.path.join(ROOT, 'tests', 'roms', os.path.dirname(path), 'psx.log'), encoding='utf-8', errors='replace').read())
+    ours = tidy(program_output(out))
+    if kind == 'timing':
+        ok, why = close_enough(ours, ref, extra)
+        return name, ok, why
+    # Every line of the real capture has to be there, in order. Newer builds of some tests
+    # print a few extra 'pass' lines the capture doesn't have; a 'fail' line is always wrong.
+    fails = [l for l in ours if l.startswith('fail - ')]
+    if fails: return name, False, fails[0][:110]
+    i = 0
+    for k, want in enumerate(ref):
+        while i < len(ours) and not same_line(name, ours[i], want): i += 1
+        if i == len(ours):
+            near = ours[k] if k < len(ours) else '(nothing)'
+            return name, False, f'missing line {k+1}: want {want!r}, near {near!r}'
+        i += 1
+    return name, True, 'matches the real console'
+
+# Values the real console reads from wires that nothing drives ("open bus"): whatever charge was
+# left on the data bus, which depends on what the CPU did just before. Not part of any chip.
+#   EXPANSION3: nothing is plugged into expansion port 3 on a retail console.
+#   I_MASK / T0_TARGET read as 32 bits: those registers have 16 bits, the top half floats.
+#   SIO_CTRL read as 32 bits from 1F80105A: half of that word is 1F80105C, a serial-port
+#   register nobody has documented (it read 0xC0C0 on this console).
+OPEN_BUS = {'cpu/io-access-bitwidth': ['EXPANSION3 (', 'I_MASK     (0x1f801074)   0x1234', 'T0_TARGET  (0x1f801108)   0x1234',
+                                       'SIO_CTRL   (0x1f80105a)   0xc0c0']}
+
+def same_line(name, a, b):
+    if a == b: return True
+    return any(b.startswith(p) and a[:12] == b[:12] for p in OPEN_BUS.get(name, []))
+
+def main():
+    args = sys.argv[1:]
+    bioses, exe, names = ['real', 'builtin'], os.path.join(ROOT, 'target-fin', 'release', 'psxp.exe'), []
+    while args:
+        a = args.pop(0)
+        if a == '--bios': b = args.pop(0); bioses = ['real', 'builtin'] if b == 'both' else [b]
+        elif a == '--exe': exe = os.path.abspath(args.pop(0))
+        else: names.append(a)
+    tests = [t for t in TESTS if not names or any(n in t[0] for n in names)]
+    for bios in bioses:
+        if bios == 'real' and not os.path.exists(REAL_BIOS):
+            print('(no real BIOS at ~/.psxp/bios/scph5501.bin, skipping that run)'); continue
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(lambda t: run_one(exe, bios, t), tests))
+        passed = sum(ok for _, ok, _ in results)
+        print(f'--- {bios} BIOS: {passed}/{len(results)} pass')
+        for name, ok, why in results: print(f'  {"PASS" if ok else "FAIL"}  {name:26s} {why}')
+
+if __name__ == '__main__':
+    main()

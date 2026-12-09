@@ -153,6 +153,14 @@ impl Bus {
         }
     }
 
+    /// A CPU store of 1 or 2 bytes, given the WHOLE 32-bit register. Memory only keeps the
+    /// bytes being stored, but I/O chips see the whole data bus (see io_write).
+    pub fn store(&mut self, addr: u32, v: u32, size: u32) {
+        let p = physical(addr);
+        if (0x1f80_1000..=0x1f80_2fff).contains(&p) { return self.io_write(p, v, size); }
+        if size == 1 { self.write8(addr, v as u8) } else { self.write16(addr, v as u16) }
+    }
+
     // ---------- time ----------
     #[inline(always)]
     pub fn add_cycles(&mut self, n: u32) {
@@ -186,6 +194,25 @@ impl Bus {
     // ---------- I/O registers ----------
     fn io_read(&mut self, p: u32, size: u32) -> u32 {
         self.catch_up();
+        let all = if size == 4 { 0xffff_ffff } else { (1u32 << (8 * size)) - 1 };
+        match p {
+            // The CD-ROM chip only has 8 data wires. A 16- or 32-bit read reads the SAME
+            // register 2 or 4 times, so the byte shows up in every lane (real-console test:
+            // cpu/io-access-bitwidth reads 0x18181818 from CDROM_STAT).
+            0x1f80_1800..=0x1f80_1803 => {
+                let mut v = 0;
+                for i in 0..size { v |= (self.cdrom.read(p & 3) as u32) << (8 * i); }
+                return v;
+            }
+            // JOY_MODE/JOY_CTRL and the serial port's MODE/CTRL/BAUD are 16-bit registers:
+            // a 32-bit read only gets the 16 bits of the one it points at
+            0x1f80_1048..=0x1f80_104f | 0x1f80_1058..=0x1f80_105f if size == 4 => {
+                return self.pad.read(p - 0x1f80_1040, 2);
+            }
+            // expansion region 2: nothing answers, so the data wires float high
+            0x1f80_2000..=0x1f80_2fff => return all,
+            _ => {}
+        }
         match p {
             0x1f80_1070 => self.irq_stat,
             0x1f80_1074 => self.irq_mask,
@@ -196,11 +223,6 @@ impl Bus {
             0x1f80_10f0 => self.dpcr,
             0x1f80_10f4 => self.dicr,
             0x1f80_1100..=0x1f80_112f => self.timers.read(((p >> 4) & 3) as usize, p & 0xc),
-            0x1f80_1800..=0x1f80_1803 => {
-                let mut v = 0;
-                for i in 0..size { v |= (self.cdrom.read((p + i) & 3) as u32) << (8 * i); }
-                v
-            }
             0x1f80_1040..=0x1f80_105f => self.pad.read(p - 0x1f80_1040, size),
             0x1f80_1c00..=0x1f80_1fff => self.spu.read(p, size),
             0x1f80_1820..=0x1f80_1827 => { let v = self.mdec.read(p & 4); self.mdec_dma(); v >> (8 * (p & 3)) }
@@ -216,6 +238,28 @@ impl Bus {
     }
     fn io_write(&mut self, p: u32, v: u32, size: u32) {
         self.catch_up();
+        // How wide is the chip being written to? The CPU always drives all 32 data wires
+        // (an 8- or 16-bit store just copies the register onto them), and each chip takes
+        // as many wires as it has. All of this is measured on a real console by the
+        // ps1-tests program cpu/io-access-bitwidth.
+        let (v, size) = match p {
+            // 8-bit chip (CD-ROM): a wider store becomes several byte writes, all to the SAME
+            // register (so a 16-bit store of 0x5678 writes 0x78, then 0x56)
+            0x1f80_1800..=0x1f80_1803 => {
+                for i in 0..size { self.cdrom.write(p & 3, (v >> (8 * i)) as u8); }
+                return;
+            }
+            // 16-bit registers of the pad and serial ports: a byte store still writes 16 bits,
+            // a 32-bit store only reaches the register it points at
+            0x1f80_1048..=0x1f80_104f | 0x1f80_1058..=0x1f80_105f if p & 1 == 0 => (v & 0xffff, 2),
+            // the sound chip has 16 data wires: a byte store writes the whole 16 bits
+            0x1f80_1c00..=0x1f80_1fff if size == 1 && p & 1 == 0 => (v & 0xffff, 2),
+            // 32-bit chips (memory control, DMA, interrupts, timers, GPU, MDEC): a byte or
+            // halfword store to the start of a register writes all 32 bits
+            0x1f80_1000..=0x1f80_103f | 0x1f80_1060..=0x1f80_112f | 0x1f80_1810..=0x1f80_1827 if p & 3 == 0 => (v, 4),
+            // anywhere else only the bytes being stored count
+            _ => (if size == 4 { v } else { v & ((1 << (8 * size)) - 1) }, size),
+        };
         match p {
             0x1f80_1070 => self.irq_stat &= v, // writing 0 bits acknowledges those interrupts
             0x1f80_1074 => self.irq_mask = v & 0x7ff,
@@ -224,7 +268,13 @@ impl Bus {
                 match p & 0xf {
                     0 => self.dma_madr[ch] = v & 0xff_ffff,
                     4 => self.dma_bcr[ch] = v,
-                    8 => { self.dma_chcr[ch] = v; if ch < 2 { self.mdec_dma(); } else { self.dma_maybe_run(ch); } }
+                    8 => {
+                        // unused bits always read 0. The ordering-table clearer (channel 6) is
+                        // wired even tighter: it only ever goes backwards into RAM, so only
+                        // its start/trigger bits (24, 28, 30) can be changed
+                        self.dma_chcr[ch] = if ch == 6 { (v & 0x5100_0000) | 2 } else { v & 0x7177_0703 };
+                        if ch < 2 { self.mdec_dma(); } else { self.dma_maybe_run(ch); }
+                    }
                     _ => {}
                 }
             }
@@ -238,16 +288,14 @@ impl Bus {
                 self.update_dicr_master();
             }
             0x1f80_1100..=0x1f80_112f => self.timers.write(((p >> 4) & 3) as usize, p & 0xc, v),
-            0x1f80_1800..=0x1f80_1803 => {
-                for i in 0..size { self.cdrom.write((p + i) & 3, (v >> (8 * i)) as u8); }
-            }
             0x1f80_1040..=0x1f80_105f => self.pad.write(p - 0x1f80_1040, v, size),
             0x1f80_1c00..=0x1f80_1fff => self.spu.write(p, v, size),
             0x1f80_1820..=0x1f80_1827 => { self.mdec.write(p & 4, v); self.mdec_dma(); }
             0x1f80_1810 => self.gpu.gp0(v),
             0x1f80_1814 => self.gpu.gp1(v),
-            // expansion region 2: the BIOS writes boot progress codes ("POST") here
-            0x1f80_2041 => {}
+            // expansion region 2: nothing there to keep what's written (the BIOS writes
+            // boot progress codes, "POST", to 1F802041)
+            0x1f80_2000..=0x1f80_2fff => {}
             _ => {
                 let o = (p - 0x1f80_1000) as usize;
                 for i in 0..size as usize { self.io[o + i] = (v >> (8 * i)) as u8; }
