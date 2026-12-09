@@ -5,7 +5,9 @@
 **PSXP (PSXperience)**: a from-scratch PlayStation emulator by Samuel. Part of the same family as
 [Sprite0](https://github.com/SamuelArther/Sprite0), the NES emulator.
 
-> Status: games run. Spyro the Dragon boots from the real disc, plays, and saves to its memory card.
+> Status: games run. Spyro the Dragon boots from the real disc, plays, and saves to its memory card
+> with PSXP's own BIOS. With Sony's BIOS its memory card reads still break off (a known open bug, shown as a fail
+> in [status.json](status.json)).
 > Every test passes (see the scoreboard below).
 
 ## The goal
