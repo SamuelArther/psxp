@@ -7,6 +7,7 @@ mod gte;
 mod gpu;
 mod pad;
 mod raster;
+mod spu;
 mod timers;
 
 use bus::Bus;

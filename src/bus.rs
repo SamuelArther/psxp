@@ -41,6 +41,8 @@ pub struct Bus {
     pub cdrom: CdRom,
     /// Controller + memory card ports (SIO0). Frontend: bus.pad.set_buttons(...) etc.
     pub pad: crate::pad::Sio0,
+    /// The sound chip. Frontend: bus.spu.take_samples() for 44.1kHz stereo audio.
+    pub spu: crate::spu::Spu,
     // ---- DMA: moves blocks of memory between RAM and the other chips without the CPU ----
     pub dma_madr: [u32; 7],
     pub dma_bcr: [u32; 7],
@@ -69,6 +71,7 @@ impl Bus {
             timers: Timers::default(),
             cdrom: CdRom::new(),
             pad: crate::pad::Sio0::new(),
+            spu: crate::spu::Spu::new(),
             dma_madr: [0; 7],
             dma_bcr: [0; 7],
             dma_chcr: [0; 7],
@@ -170,6 +173,9 @@ impl Bus {
         for n in 0..3 { if t & (1 << n) != 0 { self.irq(4 + n); } }
         if self.cdrom.tick(cycles) { self.irq(2); }
         if self.pad.tick(cycles) { self.irq(7); }
+        // CD audio goes from the CD-ROM chip into the SPU's mixer (which applies the CD enable bit)
+        while let Some((l, r)) = self.cdrom.audio.pop_front() { self.spu.push_cd_audio(l, r); }
+        if self.spu.tick(cycles) { self.irq(9); }
     }
 
     pub fn irq(&mut self, n: u32) { self.irq_stat |= 1 << n; }
@@ -193,6 +199,7 @@ impl Bus {
                 v
             }
             0x1f80_1040..=0x1f80_105f => self.pad.read(p - 0x1f80_1040, size),
+            0x1f80_1c00..=0x1f80_1fff => self.spu.read(p, size),
             0x1f80_1810 => self.gpu.read(),
             0x1f80_1814 => self.gpu.status(),
             _ => {
@@ -231,6 +238,7 @@ impl Bus {
                 for i in 0..size { self.cdrom.write((p + i) & 3, (v >> (8 * i)) as u8); }
             }
             0x1f80_1040..=0x1f80_105f => self.pad.write(p - 0x1f80_1040, v, size),
+            0x1f80_1c00..=0x1f80_1fff => self.spu.write(p, v, size),
             0x1f80_1810 => self.gpu.gp0(v),
             0x1f80_1814 => self.gpu.gp1(v),
             // expansion region 2: the BIOS writes boot progress codes ("POST") here
@@ -289,12 +297,14 @@ impl Bus {
                     6 => if i == words - 1 { 0xff_ffff } else { addr.wrapping_sub(4) & 0x1f_ffff }, // clear the ordering table
                     2 => self.gpu.read(),
                     3 => self.cdrom.dma_word(),
+                    4 => self.spu.dma_read(),
                     _ => 0,
                 };
                 set32(&mut self.ram, a as usize, v);
             } else {
                 let v = le32(&self.ram, a as usize);
                 if ch == 2 { self.gpu.gp0(v); }
+                if ch == 4 { self.spu.dma_write(v); }
             }
             addr = addr.wrapping_add(step);
         }
