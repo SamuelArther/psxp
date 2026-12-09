@@ -124,13 +124,16 @@ fn md5_hex(data: &[u8]) -> String {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
-    if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:")); }
+    if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:"), args.get(3).filter(|a| *a == "--compare").and(args.get(4)).map(|s| s.as_str())); }
     if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
     // just "psxp" (nothing else): open the window and boot, like turning a PS1 on
     // (if there's a PS1 game in a CD drive, it goes in too)
     // (also "psxp --builtin", "psxp --mute" ...: only options, no game named = same thing)
     // (but "psxp --bios X <instructions> <exe> ..." is the old test-runner mode: a plain number
     // in the arguments means that, and it must never open a window)
+    // "psxp game.chd ..." (any disc image, .m3u, or a drive letter first): play it in the window
+    // (the test runner's first argument is always a BIOS, never a disc)
+    if args.len() >= 2 && disc::looks_like_disc(&args[1]) { return frontend::play(&args[1..]); }
     let test_runner = args.iter().skip(1).any(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
     if args.len() == 1 || (args[1].starts_with("--") && !test_runner) {
         let mut play_args = args[1..].to_vec();
@@ -138,7 +141,7 @@ fn main() {
             let mut i = 0; let mut named = false;
             while i < play_args.len() {
                 let a = play_args[i].as_str();
-                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav") { i += 2; continue; }
+                if matches!(a, "--bios" | "--frames" | "--dump" | "--dump-dir" | "--wav" | "--swap-disc") { i += 2; continue; }
                 if !a.starts_with("--") { named = true; }
                 i += 1;
             }
@@ -166,10 +169,7 @@ fn main() {
     // optional: a PS-EXE to run once the BIOS has booted (test programs, homebrew)
     // optional 3rd argument: a PS-EXE to sideload, OR a disc (drive letter like D:, .cue, .bin)
     let third = args.get(3).filter(|s| !s.is_empty()).cloned();
-    let is_disc = third.as_deref().map(|a| {
-        let l = a.to_lowercase();
-        (a.len() <= 3 && a.as_bytes().get(1) == Some(&b':')) || l.ends_with(".cue") || l.ends_with(".bin") || l.ends_with(".img")
-    }).unwrap_or(false);
+    let is_disc = third.as_deref().map(disc::looks_like_disc).unwrap_or(false);
     if is_disc {
         let a = third.as_deref().unwrap();
         if let Err(e) = cdrom::insert(&mut bus.cdrom, a) { eprintln!("couldn't open the disc {a}: {e}"); std::process::exit(1); }
@@ -252,27 +252,33 @@ fn dump_vram(bus: &Bus, path: &str) {
     f.write_all(&rgb).unwrap();
 }
 
-/// psxp --disc D:  -> look at a real disc in a drive
-#[cfg(windows)]
-fn disc_info(letter: &str) {
-    use disc::Disc;
-    let mut d = match disc::windows_drive::WindowsDrive::open(letter) {
+/// psxp --disc D: (or a disc image)  -> what's on the disc: format, tracks, name, SYSTEM.CNF
+/// psxp --disc A --compare B         -> check two discs/images have exactly the same sectors
+fn disc_info(arg: &str, compare_with: Option<&str>) {
+    let mut d = match disc::open(arg) {
         Ok(d) => d,
-        Err(e) => { println!("can't read a disc in {letter}: {e}"); return; }
+        Err(e) => { println!("can't read a disc in {arg}: {e}"); return; }
     };
-    println!("disc in {letter}: {} sectors ({:.1} MB)", d.length(), d.length() as f64 * 2352.0 / 1e6);
+    if let Some(other) = compare_with {
+        let mut b = match disc::open(other) { Ok(b) => b, Err(e) => { println!("can't read {other}: {e}"); return; } };
+        match disc::compare(&mut *d, &mut *b) {
+            Ok(n) => println!("same: all {n} sectors and the track list match"),
+            Err(e) => println!("DIFFERENT: {e}"),
+        }
+        return;
+    }
+    println!("{arg}: {}", d.info());
+    println!("{} sectors ({:.1} MB)", d.length(), d.length() as f64 * 2352.0 / 1e6);
     for t in d.tracks() { println!("  track {:2}  {}  starts at sector {}", t.number, if t.audio { "audio" } else { "data " }, t.start); }
     let mut raw = [0u8; disc::RAW_SECTOR];
     match d.read_raw(16, &mut raw) {
         Ok(()) => println!("sector 16 raw: sync {:02x?} header {:02x?} mode {}", &raw[0..12], &raw[12..15], raw[15]),
         Err(e) => println!("raw read failed: {e}"),
     }
-    match disc::read_root_file(&mut d, "SYSTEM.CNF") {
-        Ok(Some(cnf)) => println!("SYSTEM.CNF:
-{}", String::from_utf8_lossy(&cnf)),
+    if let Some(v) = disc::volume_id(&mut *d) { println!("volume: {v}"); }
+    match disc::read_root_file(&mut *d, "SYSTEM.CNF") {
+        Ok(Some(cnf)) => println!("SYSTEM.CNF:\n{}", String::from_utf8_lossy(&cnf)),
         Ok(None) => println!("no SYSTEM.CNF (not a PS1 game disc?)"),
         Err(e) => println!("couldn't read the file system: {e}"),
     }
 }
-#[cfg(not(windows))]
-fn disc_info(_: &str) { println!("real drives on this OS are coming soon"); }
