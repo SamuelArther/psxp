@@ -148,6 +148,8 @@ def compare_mdec(ppm, ref):
 
 def run_one(exe, bios, t):
     name, path, kind, n, extra = t
+    if not os.path.exists(os.path.join(ROOT, 'tests', 'roms', path)):
+        return name, None, f'MISSING: tests/roms/{path} is not there'
     ppm = os.path.join(ROOT, 'tests', 'out', name.replace('/', '-') + ('' if bios == 'real' else '-builtin') + '.ppm')
     args = [exe, '--bios', REAL_BIOS if bios == 'real' else 'builtin', str(n), os.path.join(ROOT, 'tests', 'roms', path)]
     if kind in ('vram', 'mdec'): args.append(ppm)
@@ -403,15 +405,27 @@ def main():
         elif a == '--exe': exe = os.path.abspath(args.pop(0))
         else: names.append(a)
     tests = [t for t in TESTS if not names or any(n in t[0] for n in names)]
+    # A test that's missing its input (the real BIOS or the test program) didn't run, so it
+    # can't count as a pass. With FROM0_STRICT=1 (tools/verify.py) it counts as a failure.
+    strict = os.environ.get('FROM0_STRICT') == '1'
+    failed = missing = 0
     for bios in bioses:
         if bios == 'real' and not os.path.exists(REAL_BIOS):
-            print('(no real BIOS at ~/.psxp/bios/scph5501.bin, skipping that run)'); continue
+            print(f'(no real BIOS at ~/.psxp/bios/scph5501.bin: the {len(tests)} tests with it are MISSING)')
+            missing += len(tests)
+            continue
         # one test at a time: running many emulators at once makes the fans spin up
         with ThreadPoolExecutor(max_workers=int(os.environ.get("PS1TESTS_JOBS", "1"))) as pool:
             results = list(pool.map(lambda t: run_one(exe, bios, t), tests))
-        passed = sum(ok for _, ok, _ in results)
-        print(f'--- {bios} BIOS: {passed}/{len(results)} pass')
-        for name, ok, why in results: print(f'  {"PASS" if ok else "FAIL"}  {name:26s} {why}')
+        passed = sum(ok is True for _, ok, _ in results)
+        gone = sum(ok is None for _, ok, _ in results)
+        failed += sum(ok is False for _, ok, _ in results)
+        missing += gone
+        print(f'--- {bios} BIOS: {passed}/{len(results)} pass' + (f' ({gone} missing)' if gone else ''))
+        for name, ok, why in results: print(f'  {"PASS" if ok else "MISSING" if ok is None else "FAIL"}  {name:26s} {why}')
+    # the exit code tells scripts (like tools/verify.py) whether everything passed
+    if failed or (strict and missing):
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()

@@ -47,10 +47,10 @@ code says). The disc file system follows the public ISO9660 standard.
 - Sony's BIOS was never disassembled or decompiled.
 - Its code and data were never read, looked at or copied. Every function is our own code, and
   the boot screen, sound and kernel name ("PSXperience (PSXP) Native Kernel") are our own.
-- One small, honest note: the boot log uses two short phrases that a real PS1 also prints on its
-  debug console, "KERNEL SETUP!" and "BOOTSTRAP LOADER". They're plain text messages anyone sees
-  on a real console's debug output, not code or data from the ROM. Everything else in the log is
-  our own.
+- The boot log's text is our own too. (Early versions borrowed three short phrases a real PS1
+  prints on its debug console, "KERNEL SETUP!", "BOOTSTRAP LOADER" and "Execute !". On
+  2026-12-09 they were replaced with our own wording: "PSXP kernel: setting up", "PSXP:
+  loading the disc" and "PSXP: starting the game". No test or game looks at this text.)
 
 Sony's BIOS was used only from the outside: the same test programs are run on both BIOSes, and
 the results have to match a real PlayStation.

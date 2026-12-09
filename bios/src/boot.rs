@@ -36,7 +36,7 @@ pub extern "C" fn kmain() -> ! {
     // ---- the boot log (on the TTY) ----
     kprintf!("PSXperience (PSXP) Native Kernel Ver.1.0\n");
     kprintf!("(c) fROM0, Samuel Arther 2026\n");
-    kprintf!("KERNEL SETUP!\n\n");
+    kprintf!("PSXP kernel: setting up\n\n");
 
     let prid = unsafe { crate::asm::get_prid() };
     kprintf!("CPU      : MIPS R3000A (PRId 0x%08x) | RAM: %d KB\n", prid, ram_kb());
@@ -69,7 +69,7 @@ pub extern "C" fn kmain() -> ! {
         bootscreen::quiet();
     }
 
-    kprintf!("\nPSXP BOOTSTRAP LOADER Ver 1.0\n");
+    kprintf!("\nPSXP: loading the disc\n");
     kprintf!("(c) fROM0, Samuel Arther 2026\n");
     if disc { boot_disc(); }
     kprintf!("Disc Vol : (no disc)\n");
@@ -112,7 +112,7 @@ fn boot_disc() {
 
     // rebuild the kernel with the sizes the game asked for
     kernel::set_conf(cnf.event, cnf.tcb, cnf.stack);
-    kprintf!("KERNEL SETUP!\n\n");
+    kprintf!("PSXP kernel: set up again for the game\n\n");
     print_config(false);
 
     let mut h = exec::ExecHeader::default();
@@ -123,7 +123,7 @@ fn boot_disc() {
     kprintf!("Header   : PC0(%08x) GP0(%08x) T_ADDR(%08x) T_SIZE(%08x)\n", h.pc0, h.gp0, h.t_addr, h.t_size);
     if h.s_addr == 0 { h.s_addr = cnf.stack; h.s_size = 0; }
     kprintf!("Handoff  : %08x %08x\n", h.pc0, h.s_addr.wrapping_add(h.s_size));
-    kprintf!("PSXP -> Execute !\n");
+    kprintf!("PSXP: starting the game\n");
     hand_over();
     exec::do_execute(&mut h, 1, 0);
 }
@@ -160,7 +160,7 @@ extern "C" fn shell_main() -> ! {
         frame += 1;
         if frame % 120 == 0 && cdrom::check_disc() {
             if is_game_disc() { bootscreen::screen2(); bootscreen::quiet(); }
-            kprintf!("\nPSXP BOOTSTRAP LOADER Ver 1.0\n");
+            kprintf!("\nPSXP: loading the disc\n");
             boot_disc();
         }
     }
