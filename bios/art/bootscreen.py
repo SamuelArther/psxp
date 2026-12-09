@@ -90,30 +90,105 @@ def scene(k, tex):
     for i in range(8):
         a1, a2 = math.radians(i * 45), math.radians((i + 1) * 45)
         out += [0x20000000 | col((150, 80, 0), k), xy(dx, dy), xy(dx + 7 * math.cos(a1), dy + 7 * math.sin(a1)), xy(dx + 7 * math.cos(a2), dy + 7 * math.sin(a2))]
-    # engraved text: bright edge one pixel lower, then the navy letters
-    for (u, v, w, h, x, y) in tex:
-        for (c, off) in ((NAVY, 0),):
-            m = tuple(min(255, int(ch * 128 / 248)) for ch in c)       # modulate white texels to this colour
-            out += [0x64000000 | col(m, k), xy(x, y + off), (u & 0xff) | ((v & 0xff) << 8), xy(w, h)]
+    out += text_cmds(tex, k)
     return out
+
+
+def text_cmds(tex, k):
+    """Textured rectangles for each piece of text, each tinted its own colour."""
+    out = []
+    for (u, v, w, h, x, y, c) in tex:
+        m = tuple(min(255, int(ch * 128 / 248)) for ch in c)           # white texels x this = the colour
+        out += [0x64000000 | col(m, k), xy(x, y), (u & 0xff) | ((v & 0xff) << 8), xy(w, h)]
+    return out
+
+
+# ---------------- screen 2 (shows when a game disc is in): the real-looking chip ----------------
+CHIP2_Y = 178
+CHIP2_HALF = 96
+BODY_TOP, BODY_BOT = (70, 70, 76), (38, 38, 42)     # black epoxy package, a little shine on top
+ENGRAVE = (26, 26, 30)                               # laser marking: a darker shade of the body
+PS_COLOURS = [(222, 34, 44), (242, 186, 0), (0, 166, 120), (40, 96, 206)]
+
+
+def scene2(k, tex):
+    out = [0xE1000000 | (TEX_X // 64) | (2 << 7) | (1 << 9) | (1 << 10)]
+    out += [0xE3000000, 0xE4000000 | (479 << 10) | 639, 0xE5000000]
+    out += [0x02000000, 0, xy(W, H)]                                   # black
+    cx, cy, hs = CX, CHIP2_Y, CHIP2_HALF
+    # silver pins on all four sides
+    n, plen = 16, 15
+    for side in range(4):
+        for i in range(n):
+            t = (i + 0.5) / n * 2 - 1
+            a, w = t * hs * 0.88, hs * 0.028
+            pts = [(a - w, -hs), (a + w, -hs), (a - w, -hs - plen), (a + w, -hs - plen)]
+            pts = [(-y, x) if side == 1 else (-x, -y) if side == 2 else (y, -x) if side == 3 else (x, y) for x, y in pts]
+            sp = [(cx + x, cy + y) for x, y in pts]
+            out += [0x3A000000 | col((206, 206, 212), k), xy(*sp[0]), col((206, 206, 212), k), xy(*sp[1]),
+                    col((110, 110, 116), k), xy(*sp[2]), col((110, 110, 116), k), xy(*sp[3])]
+    # the body, shaded from the top down
+    out += [0x38000000 | col(BODY_TOP, k), xy(cx - hs, cy - hs), col(BODY_TOP, k), xy(cx + hs, cy - hs),
+            col(BODY_BOT, k), xy(cx - hs, cy + hs), col(BODY_BOT, k), xy(cx + hs, cy + hs)]
+    # pin-1 dimple in the corner
+    dx, dy = cx - hs + 18, cy - hs + 18
+    for i in range(8):
+        a1, a2 = math.radians(i * 45), math.radians((i + 1) * 45)
+        out += [0x20000000 | col((30, 30, 33), k), xy(dx, dy), xy(dx + 6 * math.cos(a1), dy + 6 * math.sin(a1)), xy(dx + 6 * math.cos(a2), dy + 6 * math.sin(a2))]
+    out += text_cmds(tex, k)
+    return out
+
+
+def letters(bm):
+    """split a word bitmap into its letters (columns with no ink between them)"""
+    cols = [any(bm.getpixel((x, y)) for y in range(bm.height)) for x in range(bm.width)]
+    runs, start = [], None
+    for x, on in enumerate(cols + [False]):
+        if on and start is None: start = x
+        if not on and start is not None: runs.append((start, x)); start = None
+    return runs
 
 
 def build(data_addr, sample):
     """data_addr: where the stream itself will sit in RAM (the sound data goes right after it)."""
-    big = text_bitmap('PSXP', 54, 1.5)
-    small = text_bitmap('© SAMUEL ARTHER 2026', 21, 1.0)
-    # pack both into one texture (stacked), white texels where the letters are, 0 = see-through
-    tw = max(big.width, small.width)
+    # every piece of text, stacked into one texture (white letters, 0 = see-through)
+    pieces = {
+        'title': text_bitmap('PSXP', 54, 1.5),
+        'credit': text_bitmap('© SAMUEL ARTHER 2026', 21, 1.0),
+        'mark1': text_bitmap('PSXP', 30, 1.3),
+        'mark2': text_bitmap('R3000A · 33.8688MHz', 15, 1.0),
+        'mark3': text_bitmap('PSX-CPU-01  2026', 15, 1.0),
+        'logo': text_bitmap('PSXP', 58, 1.5),
+        'name': text_bitmap('PSXperience', 24, 1.1),
+    }
+    tw = max(b.width for b in pieces.values())
     tw += tw % 2                       # VRAM uploads go in pairs of pixels
     assert tw <= 256, tw
-    th = big.height + small.height
+    th = sum(b.height for b in pieces.values())
+    assert th <= 256, th
     tex = Image.new('L', (tw, th), 0)
-    tex.paste(big, (0, 0)); tex.paste(small, (0, big.height))
+    at = {}
+    v = 0
+    for name, b in pieces.items():
+        tex.paste(b, (0, v)); at[name] = v; v += b.height
     px = [rgb15(255, 255, 255) if tex.getpixel((x, y)) else 0 for y in range(th) for x in range(tw)]
     words = [px[i] | (px[i + 1] << 16) for i in range(0, len(px), 2)]
-    # same spots as the classic screen: the name above the diamond, the credit below it
-    placed = [(0, 0, big.width, big.height, CX - big.width // 2, 98 - big.height),
-              (0, big.height, small.width, small.height, CX - small.width // 2, 388)]
+
+    def put(name, y, colour, x=None):
+        b = pieces[name]
+        return (0, at[name], b.width, b.height, CX - b.width // 2 if x is None else x, y, colour)
+
+    # screen 1: same spots as the classic screen, the name above the diamond, the credit below it
+    placed = [put('title', 98 - pieces['title'].height, NAVY), put('credit', 388, NAVY)]
+    # screen 2: the laser marking on the chip, then PSXP in four colours and the full name
+    my = CHIP2_Y - 34
+    placed2 = [put('mark1', my, ENGRAVE), put('mark2', my + pieces['mark1'].height + 10, ENGRAVE),
+               put('mark3', my + pieces['mark1'].height + pieces['mark2'].height + 16, ENGRAVE)]
+    logo = pieces['logo']
+    lx = CX - logo.width // 2
+    for (a, b), c in zip(letters(logo), PS_COLOURS):
+        placed2.append((a, at['logo'], b - a, logo.height, lx + a, 318, c))
+    placed2.append(put('name', 318 + logo.height + 14, (235, 235, 235)))
 
     stream = []
     def gp1(v): stream.extend([0x40000000, v])
@@ -155,6 +230,10 @@ def build(data_addr, sample):
     frames = [i / 40 for i in range(41)] + [1.0] * hold + [1 - i / 40 for i in range(41)]
     for k in frames:
         gp0(scene(k, placed)); wait(1)
+    # screen 2 (on a real boot this one only shows when there's a game disc in)
+    gp0(scene2(0, placed2)); wait(20)
+    for k in [i / 30 for i in range(31)] + [1.0] * 150 + [1 - i / 30 for i in range(31)]:
+        gp0(scene2(k, placed2)); wait(1)
     stream.append(0xC0000000)                         # end
     stream[madr_at] = data_addr + 4 * len(stream)     # the sound sits right after the stream
     return stream
