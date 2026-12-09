@@ -53,7 +53,10 @@ fn main() {
     // just "psxp" (nothing else): open the window and boot, like turning a PS1 on
     // (if there's a PS1 game in a CD drive, it goes in too)
     // (also "psxp --builtin", "psxp --mute" ...: only options, no game named = same thing)
-    if args.len() == 1 || args[1].starts_with("--") {
+    // (but "psxp --bios X <instructions> <exe> ..." is the old test-runner mode: a plain number
+    // in the arguments means that, and it must never open a window)
+    let test_runner = args.iter().skip(1).any(|a| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()));
+    if args.len() == 1 || (args[1].starts_with("--") && !test_runner) {
         let mut play_args = args[1..].to_vec();
         let names_a_game = {
             let mut i = 0; let mut named = false;
