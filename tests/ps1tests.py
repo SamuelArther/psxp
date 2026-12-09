@@ -45,6 +45,21 @@ TESTS = [
     ('gpu/triangle',           'gpu/triangle/triangle.exe',                       'vram', 30_000_000, None),
     ('gpu/uv-interpolation',   'gpu/uv-interpolation/uv-interpolation.exe',       'vram', 30_000_000, None),
     ('gpu/vram-to-vram-overlap', 'gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe', 'vram', 30_000_000, None),
+    # MDEC tests: VRAM compared bit for bit with the real capture (see tests/mdeccmp.py for
+    # why frame-15bit/frame-24bit without DMA are left out). The movie captures are a photo
+    # of the screen in the middle of the movie, once the 65th (15-bit) or 63rd (24-bit) frame
+    # is all in VRAM. The test puts each frame in VRAM a few strips at a time, at moments
+    # that depend on how fast the BIOS's printf is (the test prints a line per strip, and our
+    # BIOS prints much faster than Sony's). Scanning every strip: the picture matches the
+    # capture from strip read 1035 to 1041 with Sony's BIOS and 1033 to 1040 with ours
+    # (15-bit), 1003-1010 and 1000-1008 (24-bit). So the runs stop at the 14th strip read of
+    # that frame ('readDecodedDma(' printed 1038 / 1006 times), inside both windows.
+    ('mdec/8bit',              'mdec/8bit/8bit.exe',                              'mdec', 30_000_000, '8bit/vram.png'),
+    ('mdec/4bit',              'mdec/4bit/4bit.exe',                              'mdec', 30_000_000, '4bit/vram.png'),
+    ('mdec/frame-15bit-dma',   'mdec/frame/frame-15bit-dma.exe',                  'mdec', 60_000_000, 'frame/vram-15bit.png'),
+    ('mdec/frame-24bit-dma',   'mdec/frame/frame-24bit-dma.exe',                  'mdec', 60_000_000, 'frame/vram-24bit.png'),
+    ('mdec/movie-15bit',       'mdec/movie/movie-15bit.exe',                      'mdec', 200_000_000, ('movie/vram-15bit.png', 1038)),
+    ('mdec/movie-24bit',       'mdec/movie/movie-24bit.exe',                      'mdec', 200_000_000, ('movie/vram-24bit.png', 1006)),
 ]
 
 def tidy(text):
@@ -110,13 +125,25 @@ def compare_vram(name, ppm):
     n = sum(1 for v in d.get_flattened_data() if v)
     return n == 0, f'{n} pixels differ' if n else 'pixel-exact'
 
+def compare_mdec(ppm, ref):
+    """Every 5-bit channel of every VRAM pixel exactly the same (like tests/mdeccmp.py)."""
+    from PIL import Image, ImageChops
+    a = Image.open(ppm).convert('RGB')
+    b = Image.open(os.path.join(ROOT, 'tests', 'roms', 'mdec', ref)).convert('RGB')
+    d = ImageChops.difference(a, b).convert('L').point(lambda v: 255 if v else 0)
+    n = sum(1 for v in d.get_flattened_data() if v)
+    return n == 0, f'{n} pixels differ' if n else 'pixel-exact'
+
 def run_one(exe, bios, t):
     name, path, kind, n, extra = t
     ppm = os.path.join(ROOT, 'tests', 'out', name.replace('/', '-') + ('' if bios == 'real' else '-builtin') + '.ppm')
     args = [exe, '--bios', REAL_BIOS if bios == 'real' else 'builtin', str(n), os.path.join(ROOT, 'tests', 'roms', path)]
-    if kind == 'vram': args.append(ppm)
+    if kind in ('vram', 'mdec'): args.append(ppm)
     env = dict(os.environ, PSXP_HIDDEN='1')
     if name.startswith('cdrom/'): env['PSXP_DISC'] = test_disc()  # these need a disc in the drive
+    if kind == 'mdec' and isinstance(extra, tuple):
+        extra, env['PSXP_STOP_COUNT'] = extra[0], str(extra[1])
+        env['PSXP_STOP_TEXT'] = 'readDecodedDma('
     try:
         r = subprocess.run(args, capture_output=True, env=env, timeout=900, cwd=ROOT)
         out = r.stdout.decode('utf-8', 'replace')
@@ -125,6 +152,9 @@ def run_one(exe, bios, t):
     log_dir = os.path.join(ROOT, 'tests', 'out', 'ps1tests-' + bios)
     os.makedirs(log_dir, exist_ok=True)
     with open(os.path.join(log_dir, name.replace('/', '-') + '.log'), 'w', encoding='utf-8') as f: f.write(out)
+    if kind == 'mdec':
+        if not os.path.exists(ppm): return name, False, 'no VRAM dump'
+        return (name, *compare_mdec(ppm, extra))
     if kind == 'vram':
         if not os.path.exists(ppm): return name, False, 'no VRAM dump'
         ok, why = compare_vram(name, ppm)
@@ -316,7 +346,8 @@ def main():
     for bios in bioses:
         if bios == 'real' and not os.path.exists(REAL_BIOS):
             print('(no real BIOS at ~/.psxp/bios/scph5501.bin, skipping that run)'); continue
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        # one test at a time: running many emulators at once makes the fans spin up
+        with ThreadPoolExecutor(max_workers=int(os.environ.get("PS1TESTS_JOBS", "1"))) as pool:
             results = list(pool.map(lambda t: run_one(exe, bios, t), tests))
         passed = sum(ok for _, ok, _ in results)
         print(f'--- {bios} BIOS: {passed}/{len(results)} pass')

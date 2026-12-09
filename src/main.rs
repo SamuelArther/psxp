@@ -194,6 +194,12 @@ fn main() {
     let start = std::time::Instant::now();
     // PSXP_BIOS_TRACE=1: list every BIOS function call (A0/B0/C0) on stderr
     let bios_trace = std::env::var_os("PSXP_BIOS_TRACE").is_some();
+    // PSXP_STOP_TEXT=text and PSXP_STOP_COUNT=n: stop as soon as the program has printed
+    // that text n times (for tests whose real-hardware picture was taken at one moment, like
+    // "right after the 65th movie frame", which comes sooner or later depending on the BIOS)
+    let stop_text = std::env::var("PSXP_STOP_TEXT").unwrap_or_default();
+    let stop_count: usize = std::env::var("PSXP_STOP_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
+    let mut seen = 0;
     while cpu.cycles < limit {
         let pc = cpu.pc & 0x1fff_ffff;
         // BIOS functions are called by jumping to 0xA0/0xB0/0xC0 with the function number in t1
@@ -214,6 +220,10 @@ fn main() {
         if let Some(c) = putchar.filter(|_| !interrupted_at(&cpu, pc)) {
             print!("{c}");
             bus.tty.push(c);
+            if !stop_text.is_empty() && bus.tty.ends_with(&stop_text) {
+                seen += 1;
+                if seen == stop_count { break; }
+            }
         }
     }
     if let Some(out) = args.get(4) {

@@ -17,13 +17,12 @@
 #                         different build: it says blockSize=0x8, ours is hard-wired to
 #                         0x20, and data sits at other addresses. The data is identical.)
 #   frame-*-dma           60M.
-#   movie-15bit           73.9M  (the screen right after the 65th frame was decoded)
-#   movie-24bit           72.8M  (right after the 63rd)
-#       The movie references are a photo of the screen taken in the MIDDLE of the movie,
-#       not at the end. Proof: dumping VRAM every 1M instructions and comparing, every
-#       moment differs by thousands of pixels except one small window (15-bit: 73.8M-74.0M,
-#       the 65th decode; 24-bit: 72.6M-72.9M, the 63rd), where only the same tiny
-#       off-by-1 rounding differences as the frame test are left.
+#   movie-15bit/24bit     Stop at a strip read, not an instruction count:
+#                         PSXP_STOP_TEXT='readDecodedDma(' PSXP_STOP_COUNT=1038 (15-bit) or
+#                         1006 (24-bit), and any big count like 200000000. The movie
+#                         references are a photo of the screen taken in the MIDDLE of the
+#                         movie (once the 65th / 63rd frame is all in VRAM); see the note in
+#                         tests/ps1tests.py for how those two numbers were found.
 #   frame-15bit / frame-24bit (no DMA): NOT comparable with the shared reference.
 #       - frame-15bit's read loop (0x800109e0) waits for "output FIFO not empty" after EVERY
 #         word, including the very last one. The real-hardware step-by-step log shows the

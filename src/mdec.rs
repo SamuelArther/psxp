@@ -533,14 +533,17 @@ pub fn dequant(x: i32) -> i32 {
 /// The IDCT: turn 64 frequencies (in half steps) into 64 pixels.
 ///
 /// Two passes of matrix maths with the scale table (each entry is 2^15 x a cosine):
-/// first down each column, then across each row. After the first pass the hardware
-/// throws away the bottom 14 bits (rounding down), after the second it rounds to the
-/// nearest whole pixel.
+/// first down each column, then across each row.
 ///
-/// Not quite perfect yet: this matches every pixel of the real-hardware 8-bit test except
-/// 2 (both exactly on a .5 boundary, off by 1), and about 98% of the pixels of the full
-/// photo test exactly (the rest are off by 1, all on a .5 boundary too). The real chip
-/// must round somewhere slightly differently, and nobody has documented where yet.
+/// The chip doesn't do this maths with all the bits. It uses only the top bits of each
+/// table entry (psx-spx says "only the upper 13bit"), and after every single multiply it
+/// throws away the bottom bits of the answer (rounding down) before adding the eight
+/// answers up. Exactly how many bits, in each pass, was found by trying every choice
+/// against the real-hardware pictures of the mdec/frame test (15-bit and 24-bit, 76,800
+/// pixels each). Only this one matches every pixel:
+///   pass 1: the table's top 13 bits (entry >> 3); each multiply >> 7; the sum >> 4
+///   pass 2: the table's top 12 bits (entry >> 4); each multiply >> 7; the sum rounded >> 8
+/// (Using all the bits, the old way, got about 1 pixel in 20 wrong by 1.)
 pub fn idct(coef: &[i16; 64], scale: &[i16; 64]) -> [i16; 64] {
     let s = |row: usize, col: usize| scale[row * 8 + col] as i64;
     // pass 1 (down the columns): tmp[u][y] = sum over v of coef[v][u] * table[v][y]
@@ -548,8 +551,8 @@ pub fn idct(coef: &[i16; 64], scale: &[i16; 64]) -> [i16; 64] {
     for u in 0..8 {
         for y in 0..8 {
             let mut sum = 0;
-            for v in 0..8 { sum += coef[v * 8 + u] as i64 * s(v, y); }
-            tmp[u * 8 + y] = sum >> 14;
+            for v in 0..8 { sum += (coef[v * 8 + u] as i64 * (s(v, y) >> 3)) >> 7; }
+            tmp[u * 8 + y] = sum >> 4;
         }
     }
     // pass 2 (across the rows): pixel[y][x] = sum over u of tmp[u][y] * table[u][x]
@@ -557,10 +560,10 @@ pub fn idct(coef: &[i16; 64], scale: &[i16; 64]) -> [i16; 64] {
     for y in 0..8 {
         for x in 0..8 {
             let mut sum = 0;
-            for u in 0..8 { sum += tmp[u * 8 + y] * s(u, x); }
-            // 2^15 * 2^15 from the two table passes, /2^14 already done, x2 for half steps,
-            // x8 for the IDCT's usual "divide by 8": 30 - 14 + 1 + 2 = 19 bits, rounded
-            out[y * 8 + x] = ((sum + (1 << 18)) >> 19).clamp(-0x8000, 0x7fff) as i16;
+            for u in 0..8 { sum += (tmp[u * 8 + y] * (s(u, x) >> 4)) >> 7; }
+            // all the shifts together: 3+7+4 + 4+7+8 = 33 bits = the two 2^15 tables
+            // (30 bits), x2 for half steps and x8 for the IDCT's usual "divide by 8"
+            out[y * 8 + x] = ((sum + (1 << 7)) >> 8).clamp(-0x8000, 0x7fff) as i16;
         }
     }
     out
@@ -579,8 +582,11 @@ fn mono_pixel(y: i16) -> i32 { clip9(y as i32) }
 ///   B = Y + 1.772 Cb          (454/256)
 /// The fractions are kept until the very end and only then rounded to 8 or 5 bits: the
 /// real-hardware 15-bit and 24-bit captures of the same picture only agree that way.
+/// Y, Cr and Cb first go through the same 9-bit squeeze as black-and-white pixels: a very
+/// dark Y like -130 counts as -128. (The real-hardware frame test has a few pixels like
+/// that; they only match this way.)
 pub fn yuv_to_rgb256(y: i16, cr: i16, cb: i16) -> [i32; 3] {
-    let (y, cr, cb) = (y as i32 * 256, cr as i32, cb as i32);
+    let (y, cr, cb) = (clip9(y as i32) * 256, clip9(cr as i32), clip9(cb as i32));
     [
         y + 359 * cr,
         y + ((-88 * cb) & !31) + ((-183 * cr) & !7),
