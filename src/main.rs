@@ -3,6 +3,7 @@ mod bus;
 mod cdrom;
 mod cpu;
 mod disc;
+mod frontend;
 mod gte;
 mod gpu;
 mod pad;
@@ -22,6 +23,7 @@ fn bios_path() -> PathBuf {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:")); }
+    if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
     let path = args.get(1).map(PathBuf::from).unwrap_or_else(bios_path);
     let bios = match std::fs::read(&path) {
         Ok(b) => b,
