@@ -69,7 +69,7 @@ Everything is checked by tests that compare against a real console:
 
 | Suite | What it checks | Result |
 | --- | --- | --- |
-| `cargo test --release` | 83 unit tests: every chip, save states (replay pixel-for-pixel, old states keep loading), XA audio, memory cards, ... | 83 / 83 |
+| `cargo test --release` | 85 unit tests: every chip, save states (replay pixel-for-pixel, old states keep loading), XA audio, memory cards, ... | 85 / 85 |
 | `python tests/ps1tests.py` | 35 programs from the [ps1-tests](https://github.com/JaCzekanski/ps1-tests) collection (CPU, DMA, GPU drawing and timing, GTE, SPU, timers, MDEC video, CD-ROM timing, laser position and disc swap), compared with captures from a real PlayStation | 35 / 35 with Sony's BIOS, 35 / 35 with ours |
 | `python tests/extra.py` | Peter Lemon's 31 CPU and GTE instruction tests (each draws PASS/FAIL against values from a real PS1) | 31 / 31 with Sony's BIOS, 31 / 31 with ours |
 | `python tests/extra.py --amidog` | amidog's psxtest_cpu and psxtest_cpx: every CPU instruction, exceptions, interrupts, branch delay slots, bus errors, hardware breakpoints | 2 / 2 with Sony's BIOS, 2 / 2 with ours |
@@ -120,7 +120,10 @@ sector by sector). Both skip if the game isn't there; game files are never part 
 
 PSXP comes with its own BIOS, written from scratch (`bios/`), so it runs without one. If you
 put the one from your own console in `~/.psxp/bios/` PSXP uses that instead (`--bios builtin`
-picks ours anyway). How it was made clean-room: [CLEANROOM.md](CLEANROOM.md).
+picks ours anyway). Give it one from anywhere else with `--bios FILE` and, if it's a real PS1
+BIOS, PSXP keeps a copy in `~/.psxp/bios/` (the original stays where it is), so it keeps
+working with no `--bios` even if you delete the file you downloaded. How it was made
+clean-room: [CLEANROOM.md](CLEANROOM.md).
 
 ## How it's made
 

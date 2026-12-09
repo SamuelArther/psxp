@@ -843,7 +843,7 @@ mod tests {
 
     #[test]
     fn color_15bit_order_status_and_reorder() {
-        let mut m = Mdec::new();
+        let m = Mdec::new();
         assert_eq!(m.status(), 0x8004_0000); // after power-on / reset
         let mut m = mdec_with_tables();
         m.control(0x6000_0000); // let DMA requests show

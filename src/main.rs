@@ -18,8 +18,13 @@ use cpu::Cpu;
 use std::path::PathBuf;
 
 fn bios_path() -> PathBuf {
+    bios_dir().join("scph5501.bin")
+}
+
+/// PSXP's own BIOS folder, ~/.psxp/bios/: BIOS files kept here are found with no --bios.
+fn bios_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
-    PathBuf::from(home).join(".psxp").join("bios").join("scph5501.bin")
+    PathBuf::from(home).join(".psxp").join("bios")
 }
 
 /// PSXP's own BIOS (built from bios/ in this repo), inside the emulator. Sony's BIOS
@@ -44,11 +49,63 @@ pub fn identify_bios(rom: &[u8]) -> Option<&'static str> {
     KNOWN_BIOSES.iter().find(|(m, _)| *m == h).map(|(_, n)| *n)
 }
 
+/// Does this look like a real PS1 BIOS dump? Either its fingerprint is one we know, or (for
+/// dumps we haven't listed, like other regions or revisions) it's exactly 512 KB and has
+/// Sony's name in it, the way every PS1 BIOS does. PSXP's own BIOS doesn't count: it's
+/// already built in.
+pub fn is_real_bios(rom: &[u8]) -> bool {
+    if rom.len() != bus::BIOS_SIZE || rom == BUILTIN_BIOS { return false; }
+    identify_bios(rom).is_some() || rom.windows(27).any(|w| w == b"Sony Computer Entertainment")
+}
+
+/// What happened when we tried to keep a copy of a BIOS.
+#[derive(Debug, PartialEq)]
+pub enum Import {
+    /// copied into the BIOS folder under this name
+    Saved(PathBuf),
+    /// the folder already has the very same BIOS (maybe under another name)
+    AlreadyThere(PathBuf),
+    /// not a real BIOS (or PSXP's own), so it wasn't copied; the reason
+    NotABios(String),
+}
+
+/// Keep a copy of a BIOS the user gave us (from Downloads or anywhere) in `dir`, so it keeps
+/// working even if they delete the original. The original is only read, never moved or
+/// deleted. If `dir` already has the same BIOS, nothing is copied. A file with the same name
+/// but different contents is never overwritten: the copy gets "-2", "-3", ... added.
+pub fn import_bios(original: &std::path::Path, rom: &[u8], dir: &std::path::Path) -> Result<Import, String> {
+    if rom.len() != bus::BIOS_SIZE {
+        return Ok(Import::NotABios(format!("it's {} bytes, a PS1 BIOS is exactly 512 KB", rom.len())));
+    }
+    if !is_real_bios(rom) {
+        return Ok(Import::NotABios("it doesn't look like a PlayStation BIOS dump".into()));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && std::fs::metadata(&p).map(|m| m.len() as usize == rom.len()).unwrap_or(false)
+                && std::fs::read(&p).map(|b| b == rom).unwrap_or(false) {
+                return Ok(Import::AlreadyThere(p));
+            }
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("couldn't make {}: {e}", dir.display()))?;
+    let name = original.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "bios.bin".into());
+    let (stem, ext) = match name.rsplit_once('.') { Some((s, e)) => (s.to_string(), format!(".{e}")), None => (name.clone(), String::new()) };
+    let mut dest = dir.join(&name);
+    let mut n = 2;
+    while dest.exists() { dest = dir.join(format!("{stem}-{n}{ext}")); n += 1; }
+    std::fs::write(&dest, rom).map_err(|e| format!("couldn't save the BIOS to {}: {e}", dest.display()))?;
+    Ok(Import::Saved(dest))
+}
+
 /// Pick the BIOS. A real (Sony) BIOS is preferred:
 /// - "builtin" = always PSXP's own
 /// - a file path = that BIOS
 /// - nothing (or "default") = the real one at ~/.psxp/bios/scph5501.bin, or any genuine
 ///   dump in ~/.psxp/bios/; only if there's none, PSXP's own (with a note saying so).
+///   A BIOS given as a file gets copied into ~/.psxp/bios/ (see import_bios), so this
+///   finds it from then on.
 /// Returns the ROM and a name for it.
 pub fn load_bios(choice: Option<&str>) -> Result<(Vec<u8>, String), String> {
     let builtin = || (BUILTIN_BIOS.to_vec(), "PSXP BIOS (built in)".to_string());
@@ -73,7 +130,7 @@ pub fn load_bios(choice: Option<&str>) -> Result<(Vec<u8>, String), String> {
                 if let Ok(entries) = std::fs::read_dir(dir) {
                     for e in entries.flatten() {
                         if let Ok(b) = read(&e.path()) {
-                            if identify_bios(&b).is_some() { return Ok(named(b, &e.path())); }
+                            if is_real_bios(&b) { return Ok(named(b, &e.path())); }
                         }
                     }
                 }
@@ -81,7 +138,19 @@ pub fn load_bios(choice: Option<&str>) -> Result<(Vec<u8>, String), String> {
             println!("[psxp] no PS1 BIOS found, using the built-in PSXP BIOS (less accurate)");
             Ok(builtin())
         }
-        Some(p) => { let path = PathBuf::from(p); read(&path).map(|b| named(b, &path)) }
+        Some(p) => {
+            let path = PathBuf::from(p);
+            let b = read(&path)?;
+            // keep a copy in ~/.psxp/bios/, so next time it's found with no --bios
+            match import_bios(&path, &b, &bios_dir()) {
+                Ok(Import::Saved(to)) => println!("Saved your BIOS to ~/.psxp/bios/{}, so it keeps working even if you delete the original",
+                    to.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()),
+                Ok(Import::NotABios(why)) => println!("[psxp] not keeping a copy of {}: {why}", path.display()),
+                Ok(Import::AlreadyThere(_)) => {}
+                Err(e) => println!("[psxp] {e}"),
+            }
+            Ok(named(b, &path))
+        }
     }
 }
 
@@ -349,5 +418,67 @@ fn disc_info(arg: &str, compare_with: Option<&str>) {
         Ok(Some(cnf)) => println!("SYSTEM.CNF:\n{}", String::from_utf8_lossy(&cnf)),
         Ok(None) => println!("no SYSTEM.CNF (not a PS1 game disc?)"),
         Err(e) => println!("couldn't read the file system: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up 512 KB "BIOS" with Sony's name in it (no real BIOS data, so the test runs
+    /// anywhere), plus a fresh folder pair: "downloads" (where the user's file is) and "bios"
+    /// (stands in for ~/.psxp/bios/).
+    fn setup(name: &str) -> (Vec<u8>, PathBuf, PathBuf) {
+        let mut rom = vec![0u8; bus::BIOS_SIZE];
+        rom[0x108..0x108 + 32].copy_from_slice(b"Sony Computer Entertainment Inc.");
+        rom[0x40000] = 0x5a; // something unique-ish
+        let base = std::env::temp_dir().join(format!("psxp-import-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (dl, dir) = (base.join("downloads"), base.join("bios"));
+        std::fs::create_dir_all(&dl).unwrap();
+        (rom, dl, dir)
+    }
+
+    #[test]
+    fn importing_a_bios_copies_it_once() {
+        let (rom, dl, dir) = setup("once");
+        let original = dl.join("my bios.bin");
+        std::fs::write(&original, &rom).unwrap();
+        // first time: copied, with the same name, and the original is still there
+        let first = import_bios(&original, &rom, &dir).unwrap();
+        assert_eq!(first, Import::Saved(dir.join("my bios.bin")));
+        assert_eq!(std::fs::read(dir.join("my bios.bin")).unwrap(), rom);
+        assert!(original.exists());
+        // again: nothing new
+        assert_eq!(import_bios(&original, &rom, &dir).unwrap(), Import::AlreadyThere(dir.join("my bios.bin")));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // the same BIOS under another name: still nothing new
+        let renamed = dl.join("scph.bin");
+        std::fs::write(&renamed, &rom).unwrap();
+        assert!(matches!(import_bios(&renamed, &rom, &dir).unwrap(), Import::AlreadyThere(_)));
+        // a different BIOS with the same file name doesn't overwrite the first one
+        let mut other = rom.clone();
+        other[0x40001] = 1;
+        assert_eq!(import_bios(&original, &other, &dir).unwrap(), Import::Saved(dir.join("my bios-2.bin")));
+        assert_eq!(std::fs::read(dir.join("my bios.bin")).unwrap(), rom);
+        // the original is left alone the whole time
+        assert_eq!(std::fs::read(&original).unwrap(), rom);
+        let _ = std::fs::remove_dir_all(dl.parent().unwrap());
+    }
+
+    #[test]
+    fn importing_rejects_things_that_arent_a_bios() {
+        let (rom, dl, dir) = setup("reject");
+        let f = dl.join("not a bios.bin");
+        // wrong size
+        assert!(matches!(import_bios(&f, &rom[..1000], &dir).unwrap(), Import::NotABios(_)));
+        assert!(matches!(import_bios(&f, &vec![0u8; bus::BIOS_SIZE + 1], &dir).unwrap(), Import::NotABios(_)));
+        // right size, but not a PS1 BIOS
+        assert!(matches!(import_bios(&f, &vec![0u8; bus::BIOS_SIZE], &dir).unwrap(), Import::NotABios(_)));
+        // PSXP's own BIOS is built in already
+        assert!(matches!(import_bios(&f, BUILTIN_BIOS, &dir).unwrap(), Import::NotABios(_)));
+        // nothing was copied (the folder wasn't even made)
+        assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(dl.parent().unwrap());
     }
 }
