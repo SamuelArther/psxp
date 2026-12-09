@@ -191,7 +191,12 @@ fn attach_memcards(bus: &mut Bus, cards: &mut CardSaver) {
 /// isn't in the middle of a write, and nothing has been written for about a second
 /// (games write a save as many small pieces, so this waits for the whole thing).
 struct CardSaver {
+    /// the file each slot is using right now
     paths: [std::path::PathBuf; 2],
+    /// the normal card files in ~/.psxp/memcards (used whenever no SD card is plugged in)
+    home: [std::path::PathBuf; 2],
+    /// when we last looked for SD cards
+    last_scan: Option<Instant>,
     last_busy: [Option<Instant>; 2],
     /// what's in each file right now (the BIOS "test writes" a card when it first sees it,
     /// with the same bytes, so we skip saving when nothing really changed)
@@ -216,6 +221,98 @@ impl CardSaver {
             }
         }
     }
+}
+
+// --------------------------------------------------------------------------------------
+// SD cards (or USB sticks) as memory cards: put a folder called PSXP on one and plug it in.
+// Its PSXP\card1.mcd becomes the card in slot 1 (made fresh if it isn't there), and a
+// PSXP\card2.mcd, if there is one, goes in slot 2. Pull the SD card out and that memory
+// card is pulled out of the PS1 too; the home card in ~/.psxp/memcards goes back in.
+// PSXP only ever looks inside that PSXP folder and never touches anything else on the card.
+// --------------------------------------------------------------------------------------
+
+impl CardSaver {
+    fn scan_sd(&mut self, bus: &mut Bus) {
+        // looking once a second is plenty (and cheap)
+        if self.last_scan.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) { return; }
+        self.last_scan = Some(Instant::now());
+        // PSXP_SD_ROOT pretends a folder is a plugged-in SD card (for testing)
+        let roots = match std::env::var_os("PSXP_SD_ROOT") { Some(r) => vec![r.into()], None => removable_roots() };
+        let folder = roots.into_iter().map(|r| r.join("PSXP")).find(|f| f.is_dir());
+        for slot in 0..2 {
+            let want = match &folder {
+                Some(f) if slot == 0 => f.join("card1.mcd"),
+                Some(f) if f.join("card2.mcd").is_file() => f.join("card2.mcd"),
+                _ => self.home[slot].clone(),
+            };
+            if want == self.paths[slot] { continue; }
+            let pulled_out = !self.paths[slot].starts_with(self.home[slot].parent().unwrap_or(std::path::Path::new("")))
+                && !self.paths[slot].exists();
+            if pulled_out {
+                // the SD card is gone: anything the game hadn't finished writing is lost,
+                // same as yanking a real memory card mid-save
+                println!("[psxp] SD memory card pulled out of slot {}", slot + 1);
+                bus.pad.eject_memcard(slot);
+            } else {
+                // save the card that's in there now before swapping it out
+                self.update(bus, true);
+            }
+            let data = match std::fs::read(&want) {
+                Ok(d) => d,
+                Err(_) => {
+                    let d = crate::pad::formatted_card();
+                    match crate::pad::save_card_file(&want, &d) {
+                        Ok(()) => println!("[psxp] made a new memory card: {}", want.display()),
+                        Err(e) => { eprintln!("[psxp] couldn't create {}: {e}", want.display()); continue; }
+                    }
+                    d
+                }
+            };
+            match bus.pad.attach_memcard(slot, &data) {
+                Ok(()) => {
+                    println!("[psxp] memory card in slot {}: {}", slot + 1, want.display());
+                    self.paths[slot] = want;
+                    self.on_disk[slot] = data;
+                    self.last_busy[slot] = None;
+                }
+                Err(e) => eprintln!("[psxp] memory card {}: {e}", want.display()),
+            }
+        }
+    }
+}
+
+/// The top folders of removable drives (SD cards, USB sticks) that are plugged in right now.
+#[cfg(windows)]
+fn removable_roots() -> Vec<std::path::PathBuf> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
+    }
+    const DRIVE_REMOVABLE: u32 = 2;
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8).filter(|i| mask & (1 << i) != 0).filter_map(|i| {
+        let root = format!("{}:\\", (b'A' + i) as char);
+        let w: Vec<u16> = root.encode_utf16().chain([0]).collect();
+        (unsafe { GetDriveTypeW(w.as_ptr()) } == DRIVE_REMOVABLE).then(|| root.into())
+    }).collect()
+}
+
+#[cfg(target_os = "macos")]
+fn removable_roots() -> Vec<std::path::PathBuf> {
+    std::fs::read_dir("/Volumes").map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn removable_roots() -> Vec<std::path::PathBuf> {
+    let mut v = vec![];
+    for base in ["/media", "/run/media"] {
+        // /media/<user>/<card> and /run/media/<user>/<card>
+        for user in std::fs::read_dir(base).into_iter().flatten().flatten() {
+            v.extend(std::fs::read_dir(user.path()).into_iter().flatten().flatten().map(|e| e.path()));
+        }
+    }
+    v
 }
 
 // ======================================================================================
@@ -356,7 +453,7 @@ impl Machine {
         let mut m = Machine {
             cpu: Cpu::new(), bus: Bus::new(bios.clone()), bios,
             exe: exe_file.clone(), exe_file, disc, tty_line: String::new(),
-            cards: CardSaver { paths: memcard_paths(), last_busy: [None; 2], on_disk: [Vec::new(), Vec::new()] },
+            cards: CardSaver { paths: memcard_paths(), home: memcard_paths(), last_scan: None, last_busy: [None; 2], on_disk: [Vec::new(), Vec::new()] },
         };
         attach_memcards(&mut m.bus, &mut m.cards);
         if let Some(d) = m.disc.clone() {
@@ -664,6 +761,7 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
         }
 
         m.cards.update(&mut m.bus, false);
+        m.cards.scan_sd(&mut m.bus);
         if due > 0 {
             display_frame(&m.bus.gpu, &mut frame);
             p.present(&frame);
