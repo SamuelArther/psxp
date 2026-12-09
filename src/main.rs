@@ -50,6 +50,13 @@ fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:")); }
     if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
+    // just "psxp" (nothing else): open the window and boot, like turning a PS1 on
+    // (if there's a PS1 game in a CD drive, it goes in too)
+    if args.len() == 1 {
+        let found: Vec<String> = disc::find_ps1_disc().into_iter().collect();
+        if let Some(d) = found.first() { println!("[psxp] found a PlayStation disc in {d}"); }
+        return frontend::play(&found);
+    }
     // psxp --bios builtin|FILE <n> ...  is the same as  psxp builtin|FILE <n> ...
     if let Some(i) = args.iter().position(|a| a == "--bios") {
         let choice = args.get(i + 1).cloned().unwrap_or_default();

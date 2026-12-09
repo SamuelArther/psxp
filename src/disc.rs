@@ -61,6 +61,8 @@ pub mod windows_drive {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetLogicalDrives() -> u32;
+        fn GetDriveTypeW(root: *const u16) -> u32;
         fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut c_void, disp: u32, flags: u32, tmpl: Handle) -> Handle;
         fn DeviceIoControl(h: Handle, code: u32, inb: *const c_void, insz: u32, outb: *mut c_void, outsz: u32, ret: *mut u32, ov: *mut c_void) -> i32;
         fn CloseHandle(h: Handle) -> i32;
@@ -92,6 +94,16 @@ pub mod windows_drive {
             DeviceIoControl(h, code, inb.as_ptr() as _, inb.len() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut ret, std::ptr::null_mut())
         };
         if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(ret) }
+    }
+
+    /// Drive letters of every CD/DVD drive on this PC ("D:", ...)
+    pub fn optical_drives() -> Vec<String> {
+        const DRIVE_CDROM: u32 = 5;
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u8).filter(|i| mask & (1 << i) != 0).filter_map(|i| {
+            let root: Vec<u16> = format!("{}:\\", (b'A' + i) as char).encode_utf16().chain([0]).collect();
+            (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_CDROM).then(|| format!("{}:", (b'A' + i) as char))
+        }).collect()
     }
 
     impl WindowsDrive {
@@ -404,4 +416,15 @@ impl Disc for Background {
         let mut g = lock.lock().unwrap();
         if lba < g.want || lba >= g.want + AHEAD / 2 { g.want = lba; cv.notify_all(); }
     }
+}
+
+/// Look in every CD/DVD drive for a PlayStation disc (one with a SYSTEM.CNF) and return its drive letter.
+pub fn find_ps1_disc() -> Option<String> {
+    #[cfg(windows)]
+    for letter in windows_drive::optical_drives() {
+        if let Ok(mut d) = windows_drive::WindowsDrive::open(&letter) {
+            if matches!(read_root_file(&mut d, "SYSTEM.CNF"), Ok(Some(_))) { return Some(letter); }
+        }
+    }
+    None
 }
