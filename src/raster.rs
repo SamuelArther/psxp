@@ -37,13 +37,49 @@ pub struct Raster {
     /// tables keeps the old colors. Some games rely on that.
     clut_cache: [u16; 256],
     clut_key: Option<(u16, u16)>,
+    /// The GPU's 2KB texture cache: 256 lines of 8 bytes. Only which piece of the texture
+    /// each line holds is kept (the colors are read from VRAM anyway). A miss makes the GPU
+    /// stop and fetch 8 bytes from VRAM, which is why some textures draw slower than others.
+    tex_tags: [u32; 256],
+    /// How long the GPU has been busy drawing, in 1/32ths of a GPU cycle. The GPU front end
+    /// (gpu.rs) takes it after each command to know when the GPU is free again.
+    pub work: u64,
 }
 
+/// Drawing speeds, in 1/32ths of a GPU cycle. Measured from the real console's gpu/bandwidth
+/// log (how many TV lines it takes to draw a full 320x240 shape 400 times):
+///  - a plain pixel takes 27/32 of a cycle (a flat rectangle: 7603 TV lines)
+///  - a pixel that's mixed with what's already there (semi-transparent) has to read it first:
+///    14/32 more (11455 TV lines)
+///  - a texture cache miss: about 13 cycles to fetch 8 bytes of texture (a textured
+///    rectangle: 15138 TV lines), 18 for 16-bit textures (a stretched 16-bit textured quad,
+///    39938 TV lines: every 4 texels is a new cache line)
+pub const PIXEL_COST: u64 = 27;
+pub const BLEND_COST: u64 = 14;
+const MISS_COST: [u64; 4] = [430, 470, 575, 575];
+
 impl Raster {
-    pub fn new() -> Self { Raster { vram: vec![0; VRAM_W * VRAM_H], clut_cache: [0; 256], clut_key: None } }
+    pub fn new() -> Self { Raster { vram: vec![0; VRAM_W * VRAM_H], clut_cache: [0; 256], clut_key: None, tex_tags: [u32::MAX; 256], work: 0 } }
 
     /// GP0(01h) "clear cache"
-    pub fn invalidate_clut(&mut self) { self.clut_key = None; }
+    pub fn invalidate_clut(&mut self) { self.clut_key = None; self.tex_tags = [u32::MAX; 256]; }
+
+    /// The texture cache (psx-spx "Texture Cache"): it holds a 64x64 texel square of a 4-bit
+    /// texture, 32x64 of an 8-bit one or 32x32 of a 16-bit one, as 256 lines of 8 bytes
+    /// (16, 8 or 4 texels). Texel (u, v) can only go in one line; if that line holds another
+    /// part of the texture, it's a miss and costs time.
+    #[inline(always)]
+    fn cache_touch(&mut self, page: u16, u: usize, v: usize) {
+        let depth = ((page >> 7) & 3) as usize;
+        let (per_line, lines_per_row, rows) = match depth { 0 => (16, 4, 64), 1 => (8, 4, 64), _ => (4, 8, 32) };
+        let col = u / per_line;
+        let slot = (v % rows) * lines_per_row + col % lines_per_row;
+        let tag = ((page as u32 & 0x19f) << 16) | ((v as u32) << 8) | col as u32;
+        if self.tex_tags[slot] != tag {
+            self.tex_tags[slot] = tag;
+            self.work += MISS_COST[depth];
+        }
+    }
 
     fn load_clut(&mut self, page: u16, clut: u16) {
         let depth = (page >> 7) & 3;
@@ -69,12 +105,18 @@ impl Raster {
     }
 
     pub fn fill(&mut self, x: usize, y: usize, w: usize, h: usize, c: u16) {
+        // fills write 8 pixels a cycle, plus a little time to start each row
+        // (FillScreen on the real console: 1216 TV lines for 400 fills of 320x240)
+        self.work += (h * (w / 8 + 3)) as u64 * 32;
         for yy in 0..h { for xx in 0..w { self.vram[((y + yy) & 511) * VRAM_W + ((x + xx) & 1023)] = c; } }
     }
 
     pub fn copy(&mut self, sx: usize, sy: usize, dx: usize, dy: usize, w: usize, h: usize, set: bool, check: bool) {
         // the GPU reads a whole line before writing it, so overlapping copies don't smear sideways
         let mut line = vec![0u16; w];
+        // a copy reads then writes every pixel: 2 cycles each, plus ~40 to switch rows
+        // (vramToVram on the real console: 19132 TV lines for 400 copies of 320x240)
+        self.work += (h * (2 * w + 40)) as u64 * 32;
         for yy in 0..h {
             for xx in 0..w { line[xx] = self.vram_get(sx + xx, sy + yy); }
             for xx in 0..w { self.vram_write_masked(dx + xx, dy + yy, line[xx], set, check); }
@@ -83,13 +125,14 @@ impl Raster {
 
     /// Look up one texel through the texture page, color table (CLUT) and texture window.
     #[inline(always)]
-    fn texel(&self, page: u16, clut: u16, u: u8, v: u8, win: u32) -> u16 {
+    fn texel(&mut self, page: u16, clut: u16, u: u8, v: u8, win: u32) -> u16 {
         let (mx, my, ox, oy) = (win & 0x1f, (win >> 5) & 0x1f, (win >> 10) & 0x1f, (win >> 15) & 0x1f);
         let u = ((u as u32 & !(mx * 8)) | ((ox & mx) * 8)) as usize;
         let v = ((v as u32 & !(my * 8)) | ((oy & my) * 8)) as usize;
         let bx = (page as usize & 0xf) * 64;
         let by = ((page as usize >> 4) & 1) * 256;
         let _ = clut;
+        self.cache_touch(page, u, v);
         match (page >> 7) & 3 {
             0 => {
                 let w = self.vram_get(bx + u / 4, by + v);
@@ -107,6 +150,8 @@ impl Raster {
     #[inline(always)]
     fn plot(&mut self, st: &DrawState, x: i32, y: i32, rgb: (i32, i32, i32), texel: Option<u16>, semi: bool, raw: bool, dither: bool) {
         let i = (y as usize & 511) * VRAM_W + (x as usize & 1023);
+        self.work += PIXEL_COST;
+        if st.mask_check { self.work += BLEND_COST; }
         let dest = self.vram[i];
         if st.mask_check && dest & 0x8000 != 0 { return; }
         let (mut r, mut g, mut b);
@@ -133,6 +178,7 @@ impl Raster {
         }
         let (mut r, mut g, mut b) = ((r.clamp(0, 255) >> 3), (g.clamp(0, 255) >> 3), (b.clamp(0, 255) >> 3));
         if blend {
+            if !st.mask_check { self.work += BLEND_COST; }
             let (br, bg, bb) = ((dest & 0x1f) as i32, ((dest >> 5) & 0x1f) as i32, ((dest >> 10) & 0x1f) as i32);
             let mix = |bk: i32, f: i32| -> i32 {
                 match (st.texpage >> 5) & 3 {
@@ -284,6 +330,7 @@ impl Raster {
         }
     }
 }
+
 
 #[cfg(test)]
 mod tests {

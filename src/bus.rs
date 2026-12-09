@@ -54,12 +54,27 @@ pub struct Bus {
     /// CPU cycles that happened but haven't been given to the other chips yet.
     /// Chips get updated in batches (much faster), and always right before the CPU talks to them.
     pending: u32,
+    /// The clock: CPU cycles since power-on (33.8688 million a second).
+    pub now: u64,
+    /// When the CPU's write queue will have finished sending its stores to memory.
+    pub write_queue_free: u64,
+    /// After a write, main RAM needs a moment before it can be read again (see queue_write).
+    pub ram_read_ready: u64,
+    /// DMA channels that are part-way through a transfer: when each one moves its next
+    /// piece (u64::MAX = not running), and the soonest of those.
+    dma_due: [u64; 7],
+    dma_next: u64,
+    /// Where a running DMA is up to in RAM, and how many words it still has to move.
+    dma_pos: [(u32, u32); 7],
+    /// Leftover 1/16ths of a cycle from DMA timing, and "a DMA piece is running right now".
+    dma_frac: u32,
+    in_dma: bool,
 }
 
 impl Bus {
     pub fn new(bios: Vec<u8>) -> Self {
         assert_eq!(bios.len(), BIOS_SIZE, "a PS1 BIOS is exactly 512KB");
-        Bus {
+        let mut b = Bus {
             ram: vec![0; RAM_SIZE],
             scratch: [0; 1024],
             bios,
@@ -81,7 +96,18 @@ impl Bus {
             dpcr: 0x0765_4321,
             dicr: 0,
             pending: 0,
-        }
+            now: 0,
+            write_queue_free: 0,
+            ram_read_ready: 0,
+            dma_due: [u64::MAX; 7],
+            dma_next: u64::MAX,
+            dma_pos: [(0, 0); 7],
+            dma_frac: 0,
+            in_dma: false,
+        };
+        // the BIOS ROM's timing register starts out like this (and the BIOS writes the same)
+        b.io[0x10..0x14].copy_from_slice(&0x0013_243fu32.to_le_bytes());
+        b
     }
 
     // ---------- reads ----------
@@ -161,11 +187,107 @@ impl Bus {
         if size == 1 { self.write8(addr, v as u8) } else { self.write16(addr, v as u16) }
     }
 
+    // ---------- how long the CPU waits for memory ----------
+    /// Extra cycles the CPU waits when it reads `size` bytes at physical address `p`
+    /// (on top of the 1 cycle every instruction takes). These are the real console's numbers,
+    /// measured by the ps1-tests program cpu/access-time.
+    pub fn read_cost(&self, p: u32, size: u32) -> u32 {
+        match p {
+            0x0000_0000..=0x007f_ffff => 4,                      // main RAM
+            0x1f80_0000..=0x1f80_03ff => 0,                      // scratchpad: inside the CPU
+            0x1fc0_0000..=0x1fc7_ffff => self.slow_bus_cost(0x10, size), // BIOS ROM
+            0x1f00_0000..=0x1f7f_ffff => self.slow_bus_cost(0x08, size), // expansion 1
+            0x1f80_2000..=0x1f80_2fff => self.slow_bus_cost(0x1c, size), // expansion 2
+            0x1fa0_0000..=0x1fbf_ffff => self.slow_bus_cost(0x0c, size), // expansion 3
+            0x1f80_1800..=0x1f80_180f => self.slow_bus_cost(0x18, size), // CD-ROM chip
+            0x1f80_1c00..=0x1f80_1fff => self.slow_bus_cost(0x14, size), // sound chip
+            0x1f80_1000..=0x1f80_1bff => 2,                      // the CPU's own I/O (DMA, IRQ, timers, GPU, MDEC...)
+            _ => 0,                                              // cache control
+        }
+    }
+
+    /// A CPU store: it goes into the CPU's 4-entry write queue, so the CPU doesn't wait for
+    /// it, but the queue keeps the bus busy while it writes (a following read has to wait,
+    /// see Cpu::load_wait). If the queue is full the CPU waits for room.
+    pub fn queue_write(&mut self, addr: u32, size: u32) {
+        let p = physical(addr);
+        let cost = match p {
+            0x1f80_0000..=0x1f80_03ff => return, // scratchpad: inside the CPU, no queue
+            0xfffe_0000..=0xffff_ffff => return, // cache control
+            // A RAM write keeps the bus busy for 4 cycles, like a read, and RAM itself can't be
+            // read again until 8 cycles after the write started. Both measured on the real
+            // console: the timers test's sampling loop (store to RAM, then read a timer) must
+            // take 19 cycles to see every counter value equally often like the real one does,
+            // and dma/chain-looping's loop (store to RAM, read it right back) takes 16.
+            0x0000_0000..=0x007f_ffff => {
+                let start = self.write_queue_free.max(self.now);
+                self.ram_read_ready = start + 8;
+                4
+            }
+            0x1f80_1000..=0x1f80_17ff | 0x1f80_1810..=0x1f80_1bff => 2,
+            _ => self.slow_bus_write_cost(p, size),
+        };
+        let start = self.write_queue_free.max(self.now);
+        self.write_queue_free = start + cost;
+        // 4 entries: if the queue holds more than that, wait until one is written
+        let backlog = self.write_queue_free - self.now;
+        if backlog > 4 * cost { self.add_cycles((backlog - 4 * cost) as u32); }
+    }
+
+    fn slow_bus_write_cost(&self, p: u32, size: u32) -> u64 {
+        let reg = match p {
+            0x1f00_0000..=0x1f7f_ffff => 0x08,
+            0x1fa0_0000..=0x1fbf_ffff => 0x0c,
+            0x1fc0_0000..=0x1fc7_ffff => 0x10,
+            0x1f80_1c00..=0x1f80_1fff => 0x14,
+            0x1f80_1800..=0x1f80_180f => 0x18,
+            _ => 0x1c,
+        };
+        let d = le32(&self.io, reg);
+        let com = le32(&self.io, 0x20);
+        let write = d & 0xf;
+        let width = if d & (1 << 12) != 0 { 2 } else { 1 };
+        let pieces = (size + width - 1) / width;
+        let mut more = write + 2;
+        if d & (1 << 8) != 0 { more += com & 0xf; }
+        if d & (1 << 10) != 0 { more += (com >> 8) & 0xf; }
+        (write + 3 + (pieces - 1) * more) as u64
+    }
+
+    /// When a read from physical address `p` can start: after the write queue is empty, and
+    /// for main RAM also after it has recovered from the last write.
+    #[inline(always)]
+    pub fn read_ready(&self, p: u32) -> u64 {
+        if p < 0x0080_0000 { self.write_queue_free.max(self.ram_read_ready) } else { self.write_queue_free }
+    }
+
+    /// The chips on the slow external bus (BIOS ROM, CD-ROM, sound chip, expansion ports) are
+    /// read through the "bus interface unit", which waits as long as the memory control
+    /// registers 1F801008-1F801020 say. Each register has a read delay (bits 4-7), a bus
+    /// width (bit 12: 8 or 16 bits) and switches to add the shared delays in 1F801020.
+    /// A read wider than the bus is done in several pieces. Fitted to the real console:
+    ///   first piece:  read delay + 3
+    ///   each more:    read delay + 2, + COM0 if bit 8 ("recovery") + COM2 if bit 10 ("floating")
+    /// e.g. a 32-bit read from the 8-bit BIOS ROM (delay 3, floating, COM2=1) = 6+6+6+6 = 24.
+    fn slow_bus_cost(&self, reg: usize, size: u32) -> u32 {
+        let d = le32(&self.io, reg);
+        let com = le32(&self.io, 0x20);
+        let read = (d >> 4) & 0xf;
+        let width = if d & (1 << 12) != 0 { 2 } else { 1 };
+        let pieces = (size + width - 1) / width;
+        let mut more = read + 2;
+        if d & (1 << 8) != 0 { more += com & 0xf; }
+        if d & (1 << 10) != 0 { more += (com >> 8) & 0xf; }
+        read + 3 + (pieces - 1) * more
+    }
+
     // ---------- time ----------
     #[inline(always)]
     pub fn add_cycles(&mut self, n: u32) {
+        self.now += n as u64;
         self.pending += n;
         if self.pending >= 64 { self.catch_up(); }
+        if self.now >= self.dma_next && !self.in_dma { self.dma_continue(); }
     }
     pub fn catch_up(&mut self) {
         if self.pending > 0 { let n = self.pending; self.pending = 0; self.tick(n); }
@@ -173,15 +295,22 @@ impl Bus {
 
     /// Advance every chip by some CPU cycles and collect their interrupts.
     pub fn tick(&mut self, cycles: u32) {
-        let lines_before = self.gpu.hblanks;
-        self.gpu.tick(cycles);
+        // The GPU's TV timing and the timers are stepped together, stopping exactly at each
+        // blank, because timers can pause or restart at a blank.
+        let mut left = cycles;
+        while left > 0 {
+            let n = left.min(self.gpu.cycles_to_edge());
+            left -= n;
+            let (hb, vb) = (self.gpu.in_hblank, self.gpu.in_vblank);
+            let (dots, e) = self.gpu.advance(n);
+            let mut t = self.timers.tick(n, dots, hb, vb);
+            if e.hblank_start { t |= self.timers.hblank(true, self.gpu.in_vblank); }
+            if e.hblank_end { self.timers.hblank(false, self.gpu.in_vblank); }
+            if e.vblank_start { self.timers.vblank(true); }
+            if e.vblank_end { self.timers.vblank(false); }
+            for k in 0..3 { if t & (1 << k) != 0 { self.irq(4 + k); } }
+        }
         if self.gpu.vblank_irq { self.gpu.vblank_irq = false; self.irq(0); }
-        let hblanks = self.gpu.hblanks - lines_before;
-        // dot clock: GPU clock / divider that depends on the horizontal resolution
-        let div = match (self.gpu.display_mode >> 6 & 1, self.gpu.display_mode & 3) { (1, _) => 7, (_, 0) => 10, (_, 1) => 8, (_, 2) => 5, _ => 4 };
-        let dots = cycles * 11 / 7 / div;
-        let t = self.timers.tick(cycles, dots, hblanks);
-        for n in 0..3 { if t & (1 << n) != 0 { self.irq(4 + n); } }
         if self.cdrom.tick(cycles) { self.irq(2); }
         if self.pad.tick(cycles) { self.irq(7); }
         // CD audio goes from the CD-ROM chip into the SPU's mixer (which applies the CD enable bit)
@@ -308,17 +437,148 @@ impl Bus {
         let c = self.dma_chcr[ch];
         let sync = (c >> 9) & 3;
         let enabled = self.dpcr & (1 << (ch * 4 + 3)) != 0;
-        let started = c & (1 << 24) != 0 && (sync != 0 || c & (1 << 28) != 0);
-        if !enabled || !started { return; }
-        // transfers happen instantly (faster than the real console, which games don't mind)
-        match sync {
-            // MDEC DMAs wait on the MDEC, so they may stay running (see mdec_dma)
-            _ if ch < 2 => if !self.mdec_dma_step(ch) { return; },
-            2 => self.dma_linked_list(ch),
-            _ => self.dma_block(ch),
+        // In sync mode 0 the "start" bit 28 is only needed by channels that have no device
+        // asking for data (the ordering-table clearer). The GPU, CD-ROM and SPU ask by
+        // themselves: the real console runs dma/chopping's mode-0 GPU transfer and
+        // spu/memory-transfer's mode-0 SPU transfers with only bit 24 set.
+        let started = c & (1 << 24) != 0 && (sync != 0 || c & (1 << 28) != 0 || matches!(ch, 2..=4));
+        if !enabled || !started {
+            self.dma_due[ch] = u64::MAX;
+            self.update_dma_next();
+            return;
         }
+        if ch < 2 {
+            // MDEC DMAs wait on the MDEC, so they may stay running (see mdec_dma)
+            if self.mdec_dma_step(ch) { self.dma_done(ch); }
+            return;
+        }
+        // the "start" bit 28 lets go as soon as the transfer begins
+        self.dma_chcr[ch] &= !(1 << 28);
+        let bcr = self.dma_bcr[ch];
+        let words = match sync {
+            0 => if bcr & 0xffff == 0 { 0x10000 } else { bcr & 0xffff },
+            _ => 0,
+        };
+        self.dma_pos[ch] = (self.dma_madr[ch] & 0x1f_fffc, words);
+        self.dma_due[ch] = self.now;
+        if !self.in_dma { self.dma_continue(); } else { self.update_dma_next(); }
+    }
+
+    /// Is the GPU still drawing, or still being sent things to draw?
+    pub fn gpu_working(&self) -> bool {
+        self.gpu.busy > 0 || self.dma_due[2] != u64::MAX
+    }
+
+    fn update_dma_next(&mut self) {
+        self.dma_next = *self.dma_due.iter().min().unwrap();
+    }
+
+    /// Run every DMA piece that's due. Each piece holds the bus, so the CPU waits for it.
+    fn dma_continue(&mut self) {
+        self.in_dma = true;
+        loop {
+            self.update_dma_next();
+            if self.dma_next > self.now { break; }
+            let ch = (0..7).find(|&c| self.dma_due[c] <= self.now).unwrap();
+            self.dma_piece(ch);
+        }
+        self.in_dma = false;
+    }
+
+    /// How long one word takes, in 1/16ths of a cycle (psx-spx "DMA Channels": 110h cycles
+    /// per 100h words for most, 420h for the SPU; the CD-ROM chip is as slow as reading its
+    /// 8-bit bus 4 times). Reading pixels back from the GPU is slower: 25/16 (measured,
+    /// vramToCpu in gpu/bandwidth).
+    fn dma_word_cost(&self, ch: usize) -> u32 {
+        match ch {
+            2 if self.dma_chcr[2] & 1 == 0 => 25,
+            3 => self.slow_bus_cost(0x18, 4) * 16,
+            4 => 0x42,
+            _ => 17,
+        }
+    }
+
+    /// The CPU waits while the DMA has the bus.
+    fn dma_stall(&mut self, sixteenths: u32) {
+        let t = self.dma_frac + sixteenths;
+        self.dma_frac = t & 15;
+        self.add_cycles(t >> 4);
+    }
+
+    /// Move one piece of a DMA transfer. How big a piece is depends on the sync mode:
+    ///  - mode 0 all at once, or with "chopping" on, a few words at a time with gaps in
+    ///    between for the CPU (sizes in CHCR bits 16-18 and 20-22, as powers of 2)
+    ///  - mode 1 one block (BCR's low half = words per block, high half = blocks)
+    ///  - mode 2 one packet of a linked list
+    /// The setup times are measured from the real console's dma/chopping log: about 10
+    /// cycles per mode-1 block and 6 per chopped piece; and from dma/chain-looping: a list
+    /// that never ends slows the CPU to 63% of its speed (10 cycles per packet, then 18 for
+    /// the CPU).
+    fn dma_piece(&mut self, ch: usize) {
+        let c = self.dma_chcr[ch];
+        let to_ram = c & 1 == 0;
+        let w = self.dma_word_cost(ch);
+        match (c >> 9) & 3 {
+            0 => {
+                let (addr, left) = self.dma_pos[ch];
+                let chop = c & (1 << 8) != 0;
+                let n = if chop { left.min(1 << ((c >> 16) & 7)) } else { left };
+                let addr = self.dma_words(ch, addr, n, left, to_ram);
+                self.dma_pos[ch] = (addr, left - n);
+                self.dma_due[ch] = u64::MAX;
+                self.dma_stall(n * w + if chop { 6 * 16 } else { 5 * 16 });
+                if left == n { self.dma_done(ch); } else { self.dma_due[ch] = self.now + (1 << ((c >> 20) & 7)); }
+            }
+            1 => {
+                let bcr = self.dma_bcr[ch];
+                let size = if bcr & 0xffff == 0 { 0x10000 } else { bcr & 0xffff };
+                let addr = self.dma_words(ch, self.dma_madr[ch] & 0x1f_fffc, size, u32::MAX, to_ram);
+                self.dma_madr[ch] = addr & 0xff_ffff;
+                let blocks = (bcr >> 16).wrapping_sub(1) & 0xffff;
+                self.dma_bcr[ch] = (blocks << 16) | (bcr & 0xffff);
+                self.dma_due[ch] = u64::MAX;
+                // The SPU takes each word off the bus as fast as any chip, then has to store
+                // the block in its own RAM, one halfword at a time in the gaps between reading
+                // its 24 voices, before it asks for the next block. We count 16 cycles per
+                // halfword. Meanwhile the CPU runs. (spu/memory-transfer checks both: the CPU
+                // gets to run between blocks, and 1KB takes over 1638 cycles; it expects ~16
+                // cycles per byte.)
+                let (bus_w, spu_wait) = if ch == 4 { (17, size as u64 * 32) } else { (w, 0) };
+                self.dma_stall(10 * 16 + size * bus_w);
+                if blocks == 0 { self.dma_done(ch); } else { self.dma_due[ch] = self.now + spu_wait + self.device_wait(ch); }
+            }
+            2 => {
+                let addr = self.dma_madr[ch] & 0x1f_fffc;
+                let header = le32(&self.ram, addr as usize);
+                let n = header >> 24;
+                for i in 1..=n {
+                    let v = le32(&self.ram, ((addr + i * 4) & 0x1f_fffc) as usize);
+                    if ch == 2 { self.gpu.gp0(v); }
+                }
+                self.dma_due[ch] = u64::MAX;
+                self.dma_stall(10 * 16 + (1 + n) * w);
+                if header & 0x80_0000 != 0 {
+                    self.dma_madr[ch] = 0xff_ffff;
+                    self.dma_done(ch);
+                } else {
+                    self.dma_madr[ch] = header & 0xff_ffff;
+                    self.dma_due[ch] = self.now + 18 + self.device_wait(ch);
+                }
+            }
+            _ => { self.dma_due[ch] = u64::MAX; self.dma_done(ch); }
+        }
+    }
+
+    /// How long until the device can take the next block: the GPU only asks for more
+    /// while it isn't busy drawing.
+    fn device_wait(&self, ch: usize) -> u64 {
+        if ch == 2 && self.dma_chcr[2] & 1 != 0 { self.gpu.busy_cpu_cycles() } else { 0 }
+    }
+
+    /// The transfer is over: the busy bit lets go and the "done" interrupt can fire.
+    fn dma_done(&mut self, ch: usize) {
+        self.dma_due[ch] = u64::MAX;
         self.dma_chcr[ch] &= !((1 << 24) | (1 << 28));
-        // "transfer done" interrupt
         if self.dicr & (1 << (16 + ch)) != 0 {
             self.dicr |= 1 << (24 + ch);
             self.update_dicr_master();
@@ -345,22 +605,16 @@ impl Bus {
         if on && !was { self.irq(3); }
     }
 
-    fn dma_block(&mut self, ch: usize) {
-        let c = self.dma_chcr[ch];
-        let to_ram = c & 1 == 0;
-        let step: u32 = if c & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
-        let bcr = self.dma_bcr[ch];
-        let words = if (c >> 9) & 3 == 0 {
-            if bcr & 0xffff == 0 { 0x10000 } else { bcr & 0xffff }
-        } else {
-            (bcr & 0xffff) * (bcr >> 16)
-        };
-        let mut addr = self.dma_madr[ch] & 0x1f_fffc;
-        for i in 0..words {
+    /// Move `n` words between RAM (from `addr`) and a channel's device. `left` is how many
+    /// words the whole transfer still has (the ordering-table clearer ends with a marker).
+    /// Returns the next RAM address.
+    fn dma_words(&mut self, ch: usize, mut addr: u32, n: u32, left: u32, to_ram: bool) -> u32 {
+        let step: u32 = if self.dma_chcr[ch] & 2 != 0 { 4u32.wrapping_neg() } else { 4 };
+        for i in 0..n {
             let a = addr & 0x1f_fffc;
             if to_ram {
                 let v = match ch {
-                    6 => if i == words - 1 { 0xff_ffff } else { addr.wrapping_sub(4) & 0x1f_ffff }, // clear the ordering table
+                    6 => if left - i == 1 { 0xff_ffff } else { addr.wrapping_sub(4) & 0x1f_ffff }, // clear the ordering table
                     2 => self.gpu.read(),
                     3 => self.cdrom.dma_word(),
                     4 => self.spu.dma_read(),
@@ -374,22 +628,7 @@ impl Bus {
             }
             addr = addr.wrapping_add(step);
         }
-        if (c >> 9) & 3 == 1 { self.dma_madr[ch] = addr & 0xff_ffff; self.dma_bcr[ch] &= 0xffff; }
-    }
-
-    /// GPU command lists: each packet says how many words follow and where the next packet is.
-    fn dma_linked_list(&mut self, ch: usize) {
-        let mut addr = self.dma_madr[ch] & 0x1f_fffc;
-        for _ in 0..0x10_0000 { // safety net against a list that loops forever
-            let header = le32(&self.ram, addr as usize);
-            for i in 1..=(header >> 24) {
-                let v = le32(&self.ram, ((addr + i * 4) & 0x1f_fffc) as usize);
-                if ch == 2 { self.gpu.gp0(v); }
-            }
-            if header & 0x80_0000 != 0 { break; }
-            addr = header & 0x1f_fffc;
-        }
-        self.dma_madr[ch] = 0xff_ffff;
+        addr
     }
 
     fn unknown(&mut self, what: &str, p: u32, v: u32) {
@@ -405,3 +644,4 @@ fn le16(m: &[u8], o: usize) -> u16 { u16::from_le_bytes([m[o], m[o + 1]]) }
 fn set32(m: &mut [u8], o: usize, v: u32) { m[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
 #[inline(always)]
 fn set16(m: &mut [u8], o: usize, v: u16) { m[o..o + 2].copy_from_slice(&v.to_le_bytes()); }
+

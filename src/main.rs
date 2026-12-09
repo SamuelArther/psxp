@@ -204,12 +204,20 @@ fn main() {
             println!("\n[psxp] BIOS finished booting after {} instructions", cpu.cycles);
             if let Some(e) = exe.take() { load_exe(&e, &mut cpu, &mut bus); }
         }
-        let before = cpu.cycles;
+        // (the CPU tells the bus how many cycles each instruction took)
         cpu.step(&mut bus);
-        // until real memory timing is in, count ~2 cycles per instruction (the PS1's average)
-        bus.add_cycles(((cpu.cycles - before) * 2) as u32);
     }
-    if let Some(out) = args.get(4) { dump_vram(&bus, out); }
+    if let Some(out) = args.get(4) {
+        // Save the picture at the next vertical blank, once the GPU has finished what it was
+        // given. Drawing takes time, so stopping just anywhere could save half a picture;
+        // at the vblank a program has normally finished its frame and is waiting.
+        let frame = bus.gpu.frame;
+        for _ in 0..2_000_000 {
+            if bus.gpu.frame != frame && !bus.gpu_working() { break; }
+            cpu.step(&mut bus);
+        }
+        dump_vram(&bus, out);
+    }
     if std::env::var_os("PSXP_DEBUG_END").is_some() {
         eprintln!("irq_stat={:03x} irq_mask={:03x} sr={:08x} cause={:08x}", bus.irq_stat, bus.irq_mask, cpu.sr, cpu.cause);
         eprintln!("{}", bus.cdrom.debug());

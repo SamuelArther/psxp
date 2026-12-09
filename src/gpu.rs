@@ -47,9 +47,14 @@ pub struct Gpu {
     pub tex_disable_allowed: bool,
 
     // ---- timing ----
-    gpu_clock: u64,  // GPU cycles (11/7 of the CPU clock)
+    /// Leftover fraction of a GPU cycle, counted in 1/CPU_HZ steps (exact, nothing drifts).
+    gpu_clock: u64,
     pub line: u32,
+    /// GPU cycles into the current line.
     line_clock: u32,
+    /// Leftover GPU cycles towards the next dot (pixel clock tick).
+    dot_frac: u32,
+    pub in_hblank: bool,
     pub in_vblank: bool,
     pub odd_frame: bool,
     pub frame: u64,
@@ -57,11 +62,25 @@ pub struct Gpu {
     pub vblank_irq: bool,
     /// Hblanks since the last check (timer 1 can count them).
     pub hblanks: u32,
+    /// How much drawing the GPU still has to do, in 1/32ths of a GPU cycle. While it's
+    /// above 0 the GPU says it's busy (status bits 26 and 28 read 0).
+    pub busy: u64,
 }
 
-const CYCLES_PER_LINE: u32 = 3413; // NTSC, in GPU cycles
-const LINES: u32 = 263;
-const VBLANK_START: u32 = 240;
+/// The clocks (psx-spx): the CPU runs at 33.8688 MHz, the GPU at 53.693175 MHz on an NTSC
+/// console (53.203425 MHz PAL). The GPU's clock is what makes the TV picture.
+pub const CPU_HZ: u64 = 33_868_800;
+const GPU_HZ_NTSC: u64 = 53_693_175;
+const GPU_HZ_PAL: u64 = 53_203_425;
+/// A TV line is 3413 GPU cycles (NTSC) or 3406 (PAL); a picture is 263 or 314 lines.
+/// The first 240 (NTSC) / 288 (PAL) lines carry the picture, the rest are the vertical blank.
+/// The last 853 cycles of every line are the horizontal blank (Hblank). (That length is
+/// checked by the timers test: a timer that only counts during Hblank reaches ~530.)
+const HBLANK_START: u32 = 2560;
+
+/// What happened at the end of a GPU time step (see `advance`).
+#[derive(Clone, Copy, Default)]
+pub struct Edges { pub hblank_start: bool, pub hblank_end: bool, pub vblank_start: bool, pub vblank_end: bool }
 
 impl Gpu {
     pub fn new() -> Self {
@@ -81,8 +100,8 @@ impl Gpu {
             display_x: 0, display_y: 0,
             h_range: (0x200, 0xc00), v_range: (0x10, 0x100),
             display_mode: 0, display_off: true, dma_dir: 0, irq: false, tex_disable_allowed: false,
-            gpu_clock: 0, line: 0, line_clock: 0, in_vblank: false, odd_frame: false, frame: 0,
-            vblank_irq: false, hblanks: 0,
+            gpu_clock: 0, line: 0, line_clock: 0, dot_frac: 0, in_hblank: false, in_vblank: false, odd_frame: false, frame: 0,
+            vblank_irq: false, hblanks: 0, busy: 0,
         };
         g.reset();
         g
@@ -120,8 +139,10 @@ impl Gpu {
         s |= (self.irq as u32) << 24;
         let idle = self.mode == Mode::Command && self.cmd.is_empty();
         let send_ready = self.read_mode.is_some();
-        s |= 1 << 26 | 1 << 28; // ready for commands / DMA blocks (we draw instantly)
-        if !idle { s &= !(1 << 26); }
+        // ready for a command (bit 26) / a DMA block (bit 28): not while still drawing
+        let drawing = self.busy > 0;
+        if !drawing { s |= 1 << 28; }
+        if idle && !drawing { s |= 1 << 26; }
         s |= (send_ready as u32) << 27;
         s |= (self.dma_dir & 3) << 29;
         let req = match self.dma_dir { 1 => 1, 2 => (s >> 28) & 1, 3 => (s >> 27) & 1, _ => 0 };
@@ -132,34 +153,72 @@ impl Gpu {
     }
 
     // ---------------- timing ----------------
-    /// Advance by some CPU cycles.
-    pub fn tick(&mut self, cpu_cycles: u32) {
-        // GPU runs at 11/7 of the CPU clock
-        self.gpu_clock += cpu_cycles as u64 * 11;
-        let gpu_cycles = (self.gpu_clock / 7) as u32;
-        self.gpu_clock %= 7;
+    fn pal(&self) -> bool { self.display_mode & (1 << 3) != 0 }
+    fn gpu_hz(&self) -> u64 { if self.pal() { GPU_HZ_PAL } else { GPU_HZ_NTSC } }
+    fn line_len(&self) -> u32 { if self.pal() { 3406 } else { 3413 } }
+    fn lines(&self) -> u32 { if self.pal() { 314 } else { 263 } }
+    fn vblank_line(&self) -> u32 { if self.pal() { 288 } else { 240 } }
+    /// GPU cycles per dot: depends on the horizontal resolution (256/320/368/512/640 wide).
+    fn dot_div(&self) -> u32 {
+        match (self.display_mode >> 6 & 1, self.display_mode & 3) { (1, _) => 7, (_, 0) => 10, (_, 1) => 8, (_, 2) => 5, _ => 4 }
+    }
+
+    /// How many CPU cycles until the GPU has finished drawing (0 = it's free now).
+    pub fn busy_cpu_cycles(&self) -> u64 {
+        (self.busy * CPU_HZ).div_ceil(32 * self.gpu_hz())
+    }
+
+    /// How many CPU cycles until the next blank starts or ends (at least 1).
+    pub fn cycles_to_edge(&self) -> u32 {
+        let g = if self.line_clock < HBLANK_START { HBLANK_START - self.line_clock } else { self.line_len() - self.line_clock } as u64;
+        // CPU cycles n such that gpu_clock + n * GPU_HZ reaches g * CPU_HZ
+        let need = g * CPU_HZ - self.gpu_clock;
+        need.div_ceil(self.gpu_hz()).max(1) as u32
+    }
+
+    /// Move time on by `cpu_cycles` (never past the next edge: see cycles_to_edge).
+    /// Returns how many dot-clock ticks happened, and which blanks started.
+    pub fn advance(&mut self, cpu_cycles: u32) -> (u32, Edges) {
+        self.gpu_clock += cpu_cycles as u64 * self.gpu_hz();
+        let gpu_cycles = (self.gpu_clock / CPU_HZ) as u32;
+        self.gpu_clock %= CPU_HZ;
+        self.busy = self.busy.saturating_sub(gpu_cycles as u64 * 32);
+        self.dot_frac += gpu_cycles;
+        let div = self.dot_div();
+        let dots = self.dot_frac / div;
+        self.dot_frac %= div;
+        let mut e = Edges::default();
         self.line_clock += gpu_cycles;
-        while self.line_clock >= CYCLES_PER_LINE {
-            self.line_clock -= CYCLES_PER_LINE;
+        if !self.in_hblank && self.line_clock >= HBLANK_START {
+            self.in_hblank = true;
+            e.hblank_start = true;
             self.hblanks += 1;
+        }
+        if self.line_clock >= self.line_len() {
+            self.line_clock -= self.line_len();
+            self.in_hblank = false;
+            e.hblank_end = true;
             self.line += 1;
-            if self.line == VBLANK_START {
+            if self.line == self.vblank_line() {
                 self.in_vblank = true;
                 self.vblank_irq = true;
+                e.vblank_start = true;
                 self.frame += 1;
             }
-            if self.line == LINES {
+            if self.line >= self.lines() {
                 self.line = 0;
                 self.in_vblank = false;
+                e.vblank_end = true;
                 self.odd_frame = !self.odd_frame;
             }
         }
+        (dots, e)
     }
 
     // ---------------- GP1: control ----------------
     pub fn gp1(&mut self, v: u32) {
         match v >> 24 {
-            0x00 => self.reset(),
+            0x00 => { self.reset(); self.busy = 0; }
             0x01 => { self.mode = Mode::Command; self.cmd.clear(); self.polyline = false; }
             0x02 => self.irq = false,
             0x03 => self.display_off = v & 1 != 0,
@@ -205,6 +264,12 @@ impl Gpu {
 
     // ---------------- GP0: drawing commands ----------------
     pub fn gp0(&mut self, v: u32) {
+        self.gp0_word(v);
+        // whatever that drew keeps the GPU busy for a while
+        self.busy += std::mem::take(&mut self.raster.work);
+    }
+
+    fn gp0_word(&mut self, v: u32) {
         if let Mode::ToVram { x, y, w, h, i } = self.mode {
             let mut i = i;
             for half in 0..2 {
@@ -440,3 +505,4 @@ pub fn rgb24_to_15(c: u32) -> u16 {
     let b = (c >> 19) & 0x1f;
     (r | g << 5 | b << 10) as u16
 }
+

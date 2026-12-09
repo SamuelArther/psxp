@@ -56,7 +56,19 @@ pub struct Cpu {
     // ---- COP2: the GTE (3D math), see gte.rs ----
     pub gte: Gte,
 
+    /// How many instructions have run (the test runner stops after a given number).
     pub cycles: u64,
+
+    // ---- timing ----
+    /// The instruction cache: 256 lines of 4 instructions (4KB). For each line we remember
+    /// which 16 bytes of memory it holds and which of its 4 words have been loaded (bits 0-3).
+    /// (Only the timing is modelled: instructions are still read from memory, so programs
+    /// that forget to flush the cache after changing code still work.)
+    icache: Vec<u32>,
+    /// When the multiply/divide unit will have its answer ready (in bus.now cycles).
+    muldiv_ready: u64,
+    /// When the GTE will have finished its current command.
+    gte_ready: u64,
     /// Optional hook: called before each instruction with (pc, bus). Used for TTY output.
     pub trace: bool,
 }
@@ -84,6 +96,9 @@ impl Cpu {
             cop0_misc: [0; 16],
             gte: Gte::new(),
             cycles: 0,
+            icache: vec![0; 256],
+            muldiv_ready: 0,
+            gte_ready: 0,
             trace: false,
         }
     }
@@ -136,6 +151,10 @@ impl Cpu {
             return;
         }
         let ins = bus.read32(self.current_pc);
+        // every instruction takes 1 cycle, plus however long fetching it took
+        let fetch = self.fetch_cost(bus, p);
+        if fetch != 0 { Self::wait_until(bus, bus.read_ready(p)); }
+        bus.add_cycles(1 + fetch);
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
 
@@ -143,7 +162,7 @@ impl Cpu {
         if self.sr & 1 != 0 && (self.sr & self.cause & 0xff00) != 0 {
             // ...except a GTE command: the real chip finishes it anyway, and the BIOS's
             // exception handler skips over it when it returns (so it doesn't run twice)
-            if ins >> 25 == 0x25 && !self.delay_slot && self.cop_usable(2) { self.gte.command(ins); }
+            if ins >> 25 == 0x25 && !self.delay_slot && self.cop_usable(2) { self.gte_command(ins, bus); }
             self.finish_loads();
             self.exception(Exception::Interrupt);
             return;
@@ -158,6 +177,46 @@ impl Cpu {
         if r != 0 && r != self.written { self.regs[r] = v; }
         self.pending = (0, 0);
         self.regs[0] = 0;
+    }
+
+    /// Extra cycles to fetch the instruction at physical address p.
+    /// KUSEG/KSEG0 code goes through the instruction cache (when it's switched on, bit 11 of
+    /// the cache control register at FFFE0130): already in the cache = free. A miss loads the
+    /// rest of that 16-byte line from memory (the missed word first, then one more per cycle).
+    /// KSEG1 code (0xA0000000 up), like the BIOS ROM at reset, is read from memory every time.
+    #[inline(always)]
+    fn fetch_cost(&mut self, bus: &Bus, p: u32) -> u32 {
+        if self.current_pc < 0xa000_0000 && bus.cache_control & (1 << 11) != 0 {
+            let line = ((p >> 4) & 0xff) as usize;
+            let word = (p >> 2) & 3;
+            let tag = p & !0xf;
+            let e = self.icache[line];
+            let same = e & !0xf == tag;
+            if same && e & (1 << word) != 0 { return 0; }
+            let fill = (0xf << word) & 0xf;
+            self.icache[line] = tag | if same { (e & 0xf) | fill } else { fill };
+            bus.read_cost(p, 4) + (3 - word)
+        } else {
+            bus.read_cost(p, 4)
+        }
+    }
+
+    /// A load from memory: the CPU waits for the data to arrive.
+    #[inline(always)]
+    fn load_wait(&self, bus: &mut Bus, addr: u32, size: u32) {
+        let p = crate::bus::physical(addr);
+        let n = bus.read_cost(p, size);
+        if n != 0 {
+            // reads go out on the bus after any stores still waiting in the write queue
+            Self::wait_until(bus, bus.read_ready(p));
+            bus.add_cycles(n);
+        }
+    }
+
+    /// Wait (if needed) until bus.now reaches `ready`.
+    #[inline(always)]
+    fn wait_until(bus: &mut Bus, ready: u64) {
+        if ready > bus.now { bus.add_cycles((ready - bus.now) as u32); }
     }
 
     fn finish_loads(&mut self) {
@@ -221,19 +280,22 @@ impl Cpu {
                 }
                 0x0c => self.exception(Exception::Syscall),
                 0x0d => self.exception(Exception::Break),
-                0x10 => self.set(rd, self.hi), // MFHI
+                0x10 => { Self::wait_until(bus, self.muldiv_ready); self.set(rd, self.hi) } // MFHI
                 0x11 => self.hi = self.reg(rs), // MTHI
-                0x12 => self.set(rd, self.lo), // MFLO
+                0x12 => { Self::wait_until(bus, self.muldiv_ready); self.set(rd, self.lo) } // MFLO
                 0x13 => self.lo = self.reg(rs), // MTLO
                 0x18 => { // MULT
+                    self.muldiv_ready = bus.now + mult_cycles(self.reg(rs), true);
                     let r = (self.reg(rs) as i32 as i64) * (self.reg(rt) as i32 as i64);
                     self.hi = (r >> 32) as u32; self.lo = r as u32;
                 }
                 0x19 => { // MULTU
+                    self.muldiv_ready = bus.now + mult_cycles(self.reg(rs), false);
                     let r = (self.reg(rs) as u64) * (self.reg(rt) as u64);
                     self.hi = (r >> 32) as u32; self.lo = r as u32;
                 }
                 0x1a => { // DIV (dividing by zero doesn't crash a PS1, it gives these exact answers)
+                    self.muldiv_ready = bus.now + 36; // dividing always takes 36 cycles
                     let n = self.reg(rs) as i32;
                     let d = self.reg(rt) as i32;
                     if d == 0 {
@@ -246,6 +308,7 @@ impl Cpu {
                     }
                 }
                 0x1b => { // DIVU
+                    self.muldiv_ready = bus.now + 36;
                     let n = self.reg(rs);
                     let d = self.reg(rt);
                     if d == 0 { self.hi = n; self.lo = 0xffff_ffff; } else { self.hi = n % d; self.lo = n / d; }
@@ -301,7 +364,7 @@ impl Cpu {
             0x0e => self.set(rt, self.reg(rs) ^ imm), // XORI
             0x0f => self.set(rt, imm << 16), // LUI
             0x10 => self.cop0(ins, rs, rt, rd),
-            0x12 => self.cop2(ins, rs, rt, rd),
+            0x12 => self.cop2(ins, rs, rt, rd, bus),
             // COP1 and COP3 don't exist, but if a program enables them they quietly do nothing
             0x11 | 0x13 => { if !self.cop_usable(op & 3) { self.exception(Exception::CoprocessorUnusable); } }
             // ---- loads ----
@@ -309,7 +372,8 @@ impl Cpu {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 let align = match op { 0x21 | 0x25 => 1, 0x23 => 3, _ => 0 };
                 if addr & align != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
-                // with the cache isolated (BIOS cache flush), loads don't reach memory
+                let size = match op { 0x21 | 0x25 => 2, 0x23 => 4, _ => 1 };
+                self.load_wait(bus, addr, size);
                 let v = match op {
                     0x20 => bus.read8(addr) as i8 as i32 as u32, // LB
                     0x21 => bus.read16(addr) as i16 as i32 as u32, // LH
@@ -323,6 +387,8 @@ impl Cpu {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 // these see a load that's still in flight to the same register
                 let cur = if self.pending.0 == rt as usize { self.pending.1 } else { self.reg(rt) };
+                // only the bytes it needs are read (that matters on a slow 8/16-bit chip)
+                if op == 0x22 { self.load_wait(bus, addr & !3, (addr & 3) + 1); } else { self.load_wait(bus, addr, 4 - (addr & 3)); }
                 let word = bus.read32(addr & !3);
                 let v = if op == 0x22 {
                     match addr & 3 {
@@ -347,14 +413,19 @@ impl Cpu {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 let align = match op { 0x29 => 1, 0x2b => 3, _ => 0 };
                 if addr & align != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
-                if self.sr & (1 << 16) != 0 { return; } // cache isolated: writes go to the cache, not memory
+                if self.sr & (1 << 16) != 0 {
+                    // cache isolated: writes go to the cache, not memory. The BIOS does this to
+                    // empty the instruction cache, so that line is forgotten.
+                    self.icache[((addr >> 4) & 0xff) as usize] = 0;
+                    return;
+                }
                 let v = self.reg(rt);
                 match op {
                     // SB/SH hand over the whole register: the CPU puts all 32 bits on the
                     // data bus, and some I/O chips take more than the 8 or 16 bits asked for
-                    0x28 => bus.store(addr, v, 1),
-                    0x29 => bus.store(addr, v, 2),
-                    _ => bus.write32(addr, v),
+                    0x28 => { bus.queue_write(addr, 1); bus.store(addr, v, 1) }
+                    0x29 => { bus.queue_write(addr, 2); bus.store(addr, v, 2) }
+                    _ => { bus.queue_write(addr, 4); bus.write32(addr, v) }
                 }
             }
             0x2a | 0x2e => { // SWL / SWR
@@ -378,12 +449,14 @@ impl Cpu {
                         _ => (mem & 0x00ff_ffff) | (v << 24),
                     }
                 };
+                bus.queue_write(a, 4);
                 bus.write32(a, w);
             }
             0x32 => { // LWC2: load a GTE data register
                 if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
+                self.load_wait(bus, addr, 4);
                 let v = bus.read32(addr);
                 self.gte.write_data(rt, v);
             }
@@ -392,6 +465,8 @@ impl Cpu {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
                 if self.sr & (1 << 16) != 0 { return; }
+                Self::wait_until(bus, self.gte_ready);
+                bus.queue_write(addr, 4);
                 bus.write32(addr, self.gte.read_data(rt));
             }
             // LWC0/1/3, SWC0/1/3: nothing to load into, but allowed when that coprocessor is enabled
@@ -437,18 +512,64 @@ impl Cpu {
         self.sr & (1 << (28 + n)) != 0
     }
 
-    fn cop2(&mut self, ins: u32, rs: u32, rt: u32, rd: u32) {
+    /// Start a GTE command. A new command waits for the last one to finish.
+    fn gte_command(&mut self, ins: u32, bus: &mut Bus) {
+        Self::wait_until(bus, self.gte_ready);
+        self.gte.command(ins);
+        self.gte_ready = bus.now + gte_cycles(ins & 0x3f);
+    }
+
+    fn cop2(&mut self, ins: u32, rs: u32, rt: u32, rd: u32, bus: &mut Bus) {
         if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
         if ins & (1 << 25) != 0 {
             // a GTE command: the 3D math
-            return self.gte.command(ins);
+            return self.gte_command(ins, bus);
         }
         match rs {
-            0x00 => { let v = self.gte.read_data(rd); self.delayed_load(rt, v); } // MFC2
-            0x02 => { let v = self.gte.read_ctrl(rd); self.delayed_load(rt, v); } // CFC2
+            // reading a GTE register while it's still busy waits for the answer
+            0x00 => { Self::wait_until(bus, self.gte_ready); let v = self.gte.read_data(rd); self.delayed_load(rt, v); } // MFC2
+            0x02 => { Self::wait_until(bus, self.gte_ready); let v = self.gte.read_ctrl(rd); self.delayed_load(rt, v); } // CFC2
             0x04 => self.gte.write_data(rd, self.reg(rt)), // MTC2
             0x06 => self.gte.write_ctrl(rd, self.reg(rt)), // CTC2
             _ => self.exception(Exception::ReservedInstruction),
         }
     }
 }
+
+/// How long a multiply takes: the hardware stops early when the first number is small.
+/// (psx-spx: 6 cycles if it fits in 12 bits, 9 if it fits in 21 bits, otherwise 13.)
+fn mult_cycles(rs: u32, signed: bool) -> u64 {
+    // for a signed number, "small" means close to zero on either side
+    let v = if signed && (rs as i32) < 0 { !rs } else { rs };
+    if v < 0x800 { 6 } else if v < 0x10_0000 { 9 } else { 13 }
+}
+
+/// How many cycles each GTE command takes (the numbers in psx-spx's GTE command list).
+fn gte_cycles(op: u32) -> u64 {
+    match op {
+        0x01 => 15, // RTPS
+        0x06 => 8,  // NCLIP
+        0x0c => 6,  // OP
+        0x10 => 8,  // DPCS
+        0x11 => 8,  // INTPL
+        0x12 => 8,  // MVMVA
+        0x13 => 19, // NCDS
+        0x14 => 13, // CDP
+        0x16 => 44, // NCDT
+        0x1b => 17, // NCCS
+        0x1c => 11, // CC
+        0x1e => 14, // NCS
+        0x20 => 30, // NCT
+        0x28 => 5,  // SQR
+        0x29 => 8,  // DCPL
+        0x2a => 17, // DPCT
+        0x2d => 5,  // AVSZ3
+        0x2e => 6,  // AVSZ4
+        0x30 => 23, // RTPT
+        0x3d => 5,  // GPF
+        0x3e => 5,  // GPL
+        0x3f => 39, // NCCT
+        _ => 1,
+    }
+}
+

@@ -529,10 +529,8 @@ impl Machine {
             if pc == 0x0003_0000 {
                 if let Some(e) = self.exe.take() { crate::load_exe(&e, &mut self.cpu, &mut self.bus); }
             }
-            let before = self.cpu.cycles;
+            // (the CPU tells the bus how many cycles each instruction took)
             self.cpu.step(&mut self.bus);
-            // same timing guess as the test runner: ~2 cycles per instruction
-            self.bus.add_cycles(((self.cpu.cycles - before) * 2) as u32);
         }
     }
 }
