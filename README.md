@@ -34,7 +34,7 @@ psxp game.exe             or a PS1 program
 ```
 
 Options: `--aspect 4:3|native`, `--bios builtin|FILE`, `--hidden`, `--frames N`, `--dump N,N`,
-`--dump-dir DIR`, `--wav FILE`, `--mute`, `--uncapped`, `--stats`, `--press N:buttons,...`.
+`--dump-dir DIR`, `--wav FILE`, `--mute`, `--uncapped`, `--vsync-lock`, `--stats`, `--press N:buttons,...`.
 
 `--press` is for testing without touching the keyboard: `--press 2400:start,3000:cross+up,3500:F5`
 holds those buttons for 6 frames starting at that frame (or presses that F key).
@@ -44,6 +44,11 @@ fills a 4:3 screen and its pixels get squished or stretched to fit. `--aspect na
 pixel square instead ("non-squish"): Spyro's 512x240 picture shows up twice as wide as it is tall.
 Press **F7** in the window to flip between the two. Screenshots from `--dump` are always the raw
 pixels, whichever you pick.
+
+**Speed and sound pitch.** PSXP runs games at exactly the real PS1's speed, 59.29 frames a second,
+so the music and sound effects play at their true pitch. On a 60 Hz screen that means one frame
+shows twice about every 1.4 seconds. `--vsync-lock` shows exactly one game frame per screen refresh
+instead: perfectly smooth motion, but the game runs about 1.2% fast and its sound about 20 cents sharp.
 
 | Key | What it does |
 | --- | --- |

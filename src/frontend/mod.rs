@@ -618,11 +618,15 @@ impl Machine {
 // Sound: keep the queue steady
 // ======================================================================================
 
-/// The game makes sound at its own speed and the speakers play it at theirs, and the two
-/// never match perfectly (especially when one game frame is shown per screen refresh on a
-/// 60 Hz screen, which runs the game ~1% fast). So we stretch or squeeze the sound by a
-/// hair, too little to hear, to keep about 60 ms waiting in the queue: never empty
-/// (crackles) and never piling up (delay).
+/// The game makes sound at its own speed and the speakers play it at theirs. Normally the
+/// game runs at exactly the real PS1's 59.29 frames a second, so the two only differ by the
+/// tiny error between the PC's clock and the sound card's clock. We stretch or squeeze the
+/// sound by at most `max_bend` to keep about 60 ms waiting in the queue: never empty
+/// (crackles) and never piling up (delay). Stretching sound also bends its pitch, so the
+/// normal limit is 0.3% (about 5 cents, too little to hear). If the queue still runs low
+/// (the PC fell behind, or the window was busy opening), we play a moment of silence instead
+/// of bending the pitch. Only --vsync-lock (which runs the game ~1.2% fast on a 60 Hz screen)
+/// allows more bend, because it has to.
 struct AudioSync {
     pos: f64,       // where we are between input samples
     prev: [f32; 2], // the last input sample, for blending into the next batch
@@ -633,12 +637,13 @@ struct AudioSync {
 impl AudioSync {
     fn new() -> Self { AudioSync { pos: -1.0, prev: [0.0; 2], drift: 0.0, buf: Vec::new() } }
 
-    /// Decide how much to stretch, based on how full the queue is.
-    fn ratio(&mut self, queued: usize) -> f64 {
+    /// Decide how much to stretch, based on how full the queue is. Never more than
+    /// `max_bend` either way (0.003 = 0.3%, about 5 cents of pitch).
+    fn ratio(&mut self, queued: usize, max_bend: f64) -> f64 {
         let target = AUDIO_RATE as f64 * AUDIO_TARGET_SECS;
         let err = ((target - queued as f64) / target).clamp(-1.0, 1.0);
-        self.drift = (self.drift + err * 0.0002).clamp(-0.02, 0.02);
-        1.0 + err * 0.005 + self.drift
+        self.drift = (self.drift + err * 0.0002).clamp(-max_bend, max_bend);
+        (1.0 + err * 0.005 + self.drift).clamp(1.0 - max_bend, 1.0 + max_bend)
     }
 
     /// Stretch `input` (stereo) by `ratio` (output samples per input sample).
@@ -683,6 +688,10 @@ struct Options {
     wav: Option<std::path::PathBuf>,
     /// run as fast as possible (for measuring speed)
     uncapped: bool,
+    /// show exactly one game frame per screen refresh on a ~60 Hz screen: smoother motion,
+    /// but the game runs ~1.2% fast (60 vs 59.29 fps) and its sound ~20 cents sharp. Off by
+    /// default: normally the game runs at exactly the real PS1's speed.
+    vsync_lock: bool,
     mute: bool,
     /// print the speed every second
     stats: bool,
@@ -723,6 +732,7 @@ impl Options {
             dump_dir: env("PSXP_DUMP_DIR").map(Into::into).unwrap_or_else(|| ".".into()),
             wav: env("PSXP_PLAY_WAV").map(Into::into), // (PSXP_WAV is the SPU's own dump)
             uncapped: env_on("PSXP_UNCAPPED"),
+            vsync_lock: env_on("PSXP_VSYNC_LOCK"),
             mute: env_on("PSXP_MUTE"),
             stats: env_on("PSXP_STATS"),
             swap_at: env("PSXP_SWAP_DISC").map(|v| parse_list(&v)).unwrap_or_default(),
@@ -736,6 +746,7 @@ impl Options {
             match a.as_str() {
                 "--hidden" => o.hidden = true,
                 "--uncapped" => o.uncapped = true,
+                "--vsync-lock" => o.vsync_lock = true,
                 "--mute" => o.mute = true,
                 "--stats" => o.stats = true,
                 "--bios" => o.bios = Some(val()?),
@@ -770,7 +781,7 @@ pub fn play(args: &[String]) {
     let o = match Options::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE] [--aspect 4:3|native] [--press N:buttons|Fn,...]");
+            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--vsync-lock] [--mute] [--stats] [--bios builtin|FILE] [--aspect 4:3|native] [--press N:buttons|Fn,...]");
             std::process::exit(2);
         }
     };
@@ -812,10 +823,13 @@ fn new_platform(_title: &str, _hidden: bool) -> Result<Box<dyn Platform>, String
 /// The main loop.
 ///
 /// Pacing (when to run the next frame):
-///   - On a ~60 Hz screen we run exactly one PS1 frame per screen refresh. Motion is
-///     perfectly smooth; the tiny speed difference (60 vs 59.29) is soaked up by the sound.
-///   - On any other screen (like a 165 Hz laptop) we run frames by the real PS1 clock and
-///     show each new one at the next refresh.
+///   - Normally we run frames by the real PS1 clock (exactly 59.29 a second, like the real
+///     console) and show the newest one at each screen refresh. On a 60 Hz screen that means
+///     one frame is shown twice about every 1.4 seconds, but the game's speed and sound
+///     pitch are exactly right.
+///   - With --vsync-lock, on a ~60 Hz screen we run exactly one PS1 frame per screen refresh
+///     instead: perfectly smooth motion, but the game runs ~1.2% fast and sounds ~20 cents
+///     sharp (the sound is stretched to keep up).
 fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
     let mut frame = Frame { pixels: Vec::new(), width: 0, height: 0, aspect: 4.0 / 3.0 };
     let mut events = Vec::new();
@@ -897,7 +911,7 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
         }
 
         // how many frames to run this time around
-        let locked = !o.uncapped && (refresh - frame_secs).abs() < 0.0004;
+        let locked = o.vsync_lock && !o.uncapped && (refresh - frame_secs).abs() < 0.0004;
         let due = if o.uncapped { 1 } else if locked {
             clock_start = Instant::now(); by_clock = 0;
             1
@@ -937,7 +951,11 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
             if o.wav.is_some() { wav.extend_from_slice(&samples); }
             if o.mute { samples.iter_mut().for_each(|s| *s = 0); }
             if let Some(q) = p.audio_queued() {
-                let r = audio.ratio(q);
+                // running low (fell behind, or the window was busy): a moment of silence
+                // rather than stretching the sound (which would lower its pitch)
+                let low = (AUDIO_RATE as f64 * AUDIO_TARGET_SECS * 0.25) as usize;
+                if q < low { p.audio_write(&vec![0i16; (low * 2 - q) * 2]); }
+                let r = audio.ratio(q.max(low * 2), if locked { 0.02 } else { 0.003 });
                 let out = audio.resample(&samples, r);
                 p.audio_write(out);
             }
