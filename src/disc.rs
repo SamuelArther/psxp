@@ -24,6 +24,15 @@ pub trait Disc {
     /// read one raw 2352-byte sector
     fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()>;
 
+    /// Like read_raw, but never makes the emulator wait: returns None if the sector isn't
+    /// ready yet (a real drive still seeking). Discs that are always instant just read.
+    fn try_read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> Option<std::io::Result<()>> {
+        Some(self.read_raw(lba, out))
+    }
+
+    /// "the laser is about to go here": a chance to start fetching early
+    fn hint(&mut self, _lba: u32) {}
+
     /// the 2048 data bytes of a Mode 2 Form 1 sector (what filesystems use)
     fn read_data(&mut self, lba: u32) -> std::io::Result<Vec<u8>> {
         let mut raw = [0u8; RAW_SECTOR];
@@ -263,7 +272,8 @@ pub fn open(arg: &str) -> std::io::Result<Box<dyn Disc + Send>> {
     let a = arg.trim_end_matches(['\\', '/']);
     #[cfg(windows)]
     if a.len() == 2 && a.ends_with(':') {
-        return Ok(Box::new(windows_drive::WindowsDrive::open(a)?));
+        let d = windows_drive::WindowsDrive::open(a)?;
+        return Ok(Box::new(Background::new(Box::new(d))));
     }
     Ok(Box::new(Image::open(std::path::Path::new(arg))?))
 }
@@ -293,4 +303,105 @@ pub fn read_root_file(d: &mut dyn Disc, name: &str) -> std::io::Result<Option<Ve
         o += len;
     }
     Ok(None)
+}
+
+// ---------------------------------------------------------------------------------
+// Real drives are slow (a seek can take 1/5 of a second), and the emulator can't freeze
+// while it waits. So a helper thread owns the drive and reads ahead of the laser; the
+// CD-ROM chip just picks up sectors once they're in memory.
+// ---------------------------------------------------------------------------------
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex};
+
+/// how far ahead of the laser the helper reads
+const AHEAD: u32 = 96;
+
+struct Shared {
+    cache: HashMap<u32, Result<Box<[u8; RAW_SECTOR]>, String>>,
+    /// where the laser is (the helper reads from here forward)
+    want: u32,
+    quit: bool,
+}
+
+pub struct Background {
+    tracks: Vec<Track>,
+    length: u32,
+    shared: Arc<(Mutex<Shared>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Background {
+    pub fn new(mut d: Box<dyn Disc + Send>) -> Self {
+        let tracks = d.tracks().to_vec();
+        let length = d.length();
+        let shared = Arc::new((Mutex::new(Shared { cache: HashMap::new(), want: 0, quit: false }), Condvar::new()));
+        let sh = shared.clone();
+        let thread = std::thread::spawn(move || {
+            let (lock, cv) = &*sh;
+            loop {
+                // find the next sector in the read-ahead window that we don't have yet
+                let next = {
+                    let mut g = lock.lock().unwrap();
+                    loop {
+                        if g.quit { return; }
+                        let want = g.want;
+                        // forget sectors far behind or far ahead of the laser
+                        g.cache.retain(|&l, _| l + 32 >= want && l < want + AHEAD * 2);
+                        let end = (want + AHEAD).min(length);
+                        if let Some(l) = (want..end).find(|l| !g.cache.contains_key(l)) { break l; }
+                        g = cv.wait(g).unwrap();
+                    }
+                };
+                let mut buf = Box::new([0u8; RAW_SECTOR]);
+                let r = d.read_raw(next, &mut buf).map(|_| buf).map_err(|e| e.to_string());
+                let mut g = lock.lock().unwrap();
+                g.cache.insert(next, r);
+                cv.notify_all();
+            }
+        });
+        Background { tracks, length, shared, thread: Some(thread) }
+    }
+
+    fn take(&self, lba: u32, out: &mut [u8; RAW_SECTOR], wait: bool) -> Option<std::io::Result<()>> {
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap();
+        // move the read-ahead window if the laser is outside it
+        if lba < g.want || lba >= g.want + AHEAD / 2 { g.want = lba; cv.notify_all(); }
+        loop {
+            if let Some(r) = g.cache.get(&lba) {
+                let res = match r {
+                    Ok(b) => { out.copy_from_slice(&b[..]); Ok(()) }
+                    Err(e) => Err(std::io::Error::other(e.clone())),
+                };
+                // reading this one moves the window forward
+                if g.want < lba { g.want = lba; cv.notify_all(); }
+                return Some(res);
+            }
+            if !wait { return None; }
+            g = cv.wait(g).unwrap();
+        }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        { let (lock, cv) = &*self.shared; lock.lock().unwrap().quit = true; cv.notify_all(); }
+        if let Some(t) = self.thread.take() { let _ = t.join(); }
+    }
+}
+
+impl Disc for Background {
+    fn tracks(&self) -> &[Track] { &self.tracks }
+    fn length(&self) -> u32 { self.length }
+    fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
+        self.take(lba, out, true).unwrap()
+    }
+    fn try_read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> Option<std::io::Result<()>> {
+        self.take(lba, out, false)
+    }
+    fn hint(&mut self, lba: u32) {
+        let (lock, cv) = &*self.shared;
+        let mut g = lock.lock().unwrap();
+        if lba < g.want || lba >= g.want + AHEAD / 2 { g.want = lba; cv.notify_all(); }
+    }
 }

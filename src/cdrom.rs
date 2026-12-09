@@ -466,6 +466,7 @@ impl CdRom {
             // seeks on the real thing take roughly 1/10th of a second plus more for long jumps
             self.drive_timer = seek_time(dist);
             self.lba = self.setloc;
+            if let Some(d) = self.disc.as_mut() { d.hint(self.lba); }
             self.drive = Drive::Seeking { then };
         } else {
             self.drive = if then == AfterSeek::Play { Drive::Playing } else { Drive::Reading };
@@ -548,9 +549,16 @@ impl CdRom {
     fn read_sector(&mut self) {
         let mut raw = Box::new([0u8; RAW_SECTOR]);
         let lba = self.lba;
-        self.lba += 1;
         let Some(d) = self.disc.as_mut() else { return };
-        if lba >= d.length() || d.read_raw(lba, &mut raw).is_err() {
+        let got = if lba >= d.length() { Some(Err(std::io::Error::other("end of disc"))) } else { d.try_read_raw(lba, &mut raw) };
+        let Some(got) = got else {
+            // a real drive hasn't caught up yet: this sector shows up a little later,
+            // like on a slow drive, instead of freezing the whole emulator
+            self.drive_timer += self.sector_time() / 8 - self.sector_time();
+            return;
+        };
+        self.lba += 1;
+        if got.is_err() {
             // reading off the end of the disc or a bad spot
             self.drive = Drive::Idle;
             let a = self.error(0x04);
