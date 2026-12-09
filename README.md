@@ -117,7 +117,7 @@ The code is written with **[Claude Code](https://claude.com/claude-code)** (AI c
 
 ## License
 
-Not decided yet.
+**GPL-3.0** (see [LICENSE](LICENSE)). You're free to use, study, share and change it. If you share a version built on it, it has to stay under the GPL with its full source code, and it has to keep the "© fROM0, Samuel Arther 2026" copyright. Nobody can turn it into a closed-source product or pass it off as their own. The Zilla Slab font in `bios/art/` is under the SIL Open Font License (`bios/art/OFL.txt`).
 
 ---
 
