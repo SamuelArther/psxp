@@ -48,6 +48,18 @@ TESTS = [
     ('gpu/triangle',           'gpu/triangle/triangle.exe',                       'vram', 30_000_000, None),
     ('gpu/uv-interpolation',   'gpu/uv-interpolation/uv-interpolation.exe',       'vram', 30_000_000, None),
     ('gpu/vram-to-vram-overlap', 'gpu/vram-to-vram-overlap/vram-to-vram-overlap.exe', 'vram', 30_000_000, None),
+    # Not here, on purpose:
+    #   timer-dump: its own psx.log starts "WARNING: This test requires you to have modified PSX
+    #     motherboard with CPU PIN 160 (TCLK0) disconnected from GPU and connected to CPU PIN 70
+    #     (RTS)". It clocks timer 0 by hand through that wire; no normal PS1 can run it.
+    #   gpu/benchmark, gpu/animated-triangle, gpu/version-detect, input/pad, cdrom/terminal,
+    #     spu/ram-sandbox, spu/stereo, spu/test, spu/toolbox: no capture from a real console
+    #     to compare with (only a screenshot of the benchmark's random triangles, or nothing
+    #     at all). gte-fuzz's capture is checked by a unit test in src/gte.rs instead.
+    #   mdec/step-by-step-log: NOT DONE YET. Its capture is from a different build (other
+    #     addresses), and apart from those our log differs in one place: after the last
+    #     brightness block of a macroblock, the real MDEC shows "current block 4" (Cr) for 8
+    #     more reads before "5"; ours goes to 5 straight away.
     # MDEC tests: VRAM compared bit for bit with the real capture (see tests/mdeccmp.py for
     # why frame-15bit/frame-24bit without DMA are left out). The movie captures are a photo
     # of the screen in the middle of the movie, once the 65th (15-bit) or 63rd (24-bit) frame

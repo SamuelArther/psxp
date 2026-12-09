@@ -18,6 +18,8 @@ pub enum Exception {
     StoreAddressError = 0x5,
     /// The CPU tried to fetch an instruction from somewhere that can't give it one.
     BusErrorInstruction = 0x6,
+    /// A load or store to somewhere with nothing behind it.
+    BusErrorData = 0x7,
     Syscall = 0x8,
     Break = 0x9,
     ReservedInstruction = 0xa,
@@ -51,7 +53,19 @@ pub struct Cpu {
     pub cause: u32,    // why the last exception happened
     pub epc: u32,      // where to return to after an exception
     pub badvaddr: u32, // the bad address of the last address error
-    pub cop0_misc: [u32; 16], // breakpoint registers etc (stored, not used yet)
+    pub cop0_misc: [u32; 16], // breakpoint registers: 3 BPC, 5 BDA, 6 TAR, 7 DCIC, 9 BDAM, 11 BPCM
+    /// The last instruction wrote SR. On the real chip a new SR is only looked at one
+    /// instruction later, so the instruction right after "MTC0 SR" still runs before an
+    /// interrupt that the write switched on. (amidog's psxtest_cpx "INTR" test, which has
+    /// the answers from a real PS1: switching interrupts on with SR returns to 4 bytes after
+    /// the next instruction; setting a software interrupt in CAUSE stops right at it.)
+    irq_wait: bool,
+    /// Bits 26-27 of the instruction being run. The real chip copies them into CAUSE bits
+    /// 28-29 ("CE") on every exception an instruction causes: the coprocessor number for
+    /// a COP instruction, but also 3 for LW, 1 for LH, 2 for LWC2... (amidog's psxtest_cpx
+    /// "BREAK" and "SLOT" tests, answers from a real PS1). Exceptions that happen before an
+    /// instruction runs (interrupts, bad fetches) and data bus errors leave 0 there.
+    ce: u32,
 
     // ---- COP2: the GTE (3D math), see gte.rs ----
     pub gte: Gte,
@@ -89,6 +103,8 @@ impl Cpu {
             delay_slot: false,
             branch_taken: false,
             taken_slot: false,
+            irq_wait: false,
+            ce: 0,
             sr: 0,
             cause: 0,
             epc: 0,
@@ -129,11 +145,16 @@ impl Cpu {
         self.branch = false;
         self.branch_taken = false;
         self.cycles += 1;
+        self.ce = 0;
 
         // hardware interrupt line = any enabled interrupt in I_STAT/I_MASK
         if bus.irq_stat & bus.irq_mask != 0 { self.cause |= 1 << 10; } else { self.cause &= !(1 << 10); }
 
+        // the hardware breakpoint on running an address (see DCIC below)
+        let pc_break = self.dcic() & (1 << 24) != 0 && self.debug_on(self.current_pc) && break_match(self.current_pc, self.cop0_misc[3], self.cop0_misc[11]);
+        if pc_break { self.cop0_misc[7] |= 0b11; } // "a break happened", "it was the BPC one"
         if self.current_pc & 3 != 0 {
+            // (a misaligned address wins over the breakpoint, which only sets its status bits)
             self.badvaddr = self.current_pc;
             self.finish_loads();
             self.exception(Exception::LoadAddressError);
@@ -144,8 +165,17 @@ impl Cpu {
         // from the interrupt controller and the MDEC, but happily runs code stored in the
         // sound chip's or the DMA controller's registers (measured by the ps1-tests program
         // cpu/code-in-io, which stores "jr ra; nop" in each and jumps there).
+        // Addresses with nothing behind them at all are a bus error too (nothing_there).
+        // A breakpoint on the address comes first (psxtest_cpx: a breakpoint at 4003CFD0
+        // goes to the debug handler, not to the bus error).
+        if pc_break && self.dcic() & (1 << 31) != 0 {
+            self.finish_loads();
+            self.exception_at(Exception::Break, 0x8000_0040, 0xbfc0_0140);
+            return;
+        }
         let p = crate::bus::physical(self.current_pc);
-        if (0x1f80_0000..=0x1f80_03ff).contains(&p) || (0x1f80_1070..=0x1f80_107f).contains(&p) || (0x1f80_1820..=0x1f80_182f).contains(&p) {
+        if (0x1f80_0000..=0x1f80_03ff).contains(&p) || (0x1f80_1070..=0x1f80_107f).contains(&p) || (0x1f80_1820..=0x1f80_182f).contains(&p)
+            || nothing_there(p) {
             self.finish_loads();
             self.exception(Exception::BusErrorInstruction);
             return;
@@ -158,8 +188,10 @@ impl Cpu {
         self.pc = self.next_pc;
         self.next_pc = self.pc.wrapping_add(4);
 
-        // interrupts are taken before the instruction runs
-        if self.sr & 1 != 0 && (self.sr & self.cause & 0xff00) != 0 {
+        // interrupts are taken before the instruction runs (but not right after an MTC0 to
+        // SR: that write lands one instruction late)
+        let irq_wait = std::mem::take(&mut self.irq_wait);
+        if !irq_wait && self.sr & 1 != 0 && (self.sr & self.cause & 0xff00) != 0 {
             // ...except a GTE command: the real chip finishes it anyway, and the BIOS's
             // exception handler skips over it when it returns (so it doesn't run twice)
             if ins >> 25 == 0x25 && !self.delay_slot && self.cop_usable(2) { self.gte_command(ins, bus); }
@@ -171,6 +203,7 @@ impl Cpu {
         self.pending = self.load;
         self.load = (0, 0);
         self.written = 0;
+        self.ce = (ins >> 26) & 3;
         self.execute(ins, bus);
         // the previous instruction's load lands now, unless this instruction wrote that register
         let (r, v) = self.pending;
@@ -219,6 +252,14 @@ impl Cpu {
         if ready > bus.now { bus.add_cycles((ready - bus.now) as u32); }
     }
 
+    /// Wait for the GTE to finish its command. When the CPU really has to stop and wait,
+    /// starting again costs one more cycle. (amidog's psxtest_gte "TIMING" test, answers
+    /// from a real PS1: SQR (5 cycles) then MFC2 right after it takes 13 cycles around its
+    /// loop, not 12; MFC2 5 instructions later doesn't wait at all and takes 12.)
+    fn wait_for_gte(bus: &mut Bus, ready: u64) {
+        if ready > bus.now { bus.add_cycles((ready - bus.now) as u32 + 1); }
+    }
+
     fn finish_loads(&mut self) {
         let (r, v) = self.load;
         if r != 0 { self.regs[r] = v; }
@@ -226,14 +267,79 @@ impl Cpu {
     }
 
     pub fn exception(&mut self, e: Exception) {
-        // BEV bit: during boot, exceptions go to the BIOS ROM instead of RAM
-        let handler = if self.sr & (1 << 22) != 0 { 0xbfc0_0180 } else { 0x8000_0080 };
+        self.exception_at(e, 0x8000_0080, 0xbfc0_0180);
+    }
+
+    /// DCIC (COP0 register 7) controls the debug breakpoints. Bit 23 switches bits 24-31 on
+    /// at all, bit 29 allows breaks at kernel addresses (80000000 up) and bit 30 at user
+    /// addresses (below 80000000). That's about the address, not the CPU's mode: the CPU
+    /// runs in kernel mode all through psxtest_cpx "BREAK", and with only bit 29 set a real
+    /// PS1 ignores matches at 001F0001, 401F0001 and 601F0001. Bit 24 is the
+    /// "break when running the address in BPC" one (only the address bits set in BPCM are
+    /// compared), and bit 31 says whether a break jumps to the debug handler at 80000040
+    /// or only sets the status bits 0-5. (psx-spx "COP0 Debug Registers")
+    fn dcic(&self) -> u32 { self.cop0_misc[7] }
+    fn debug_on(&self, addr: u32) -> bool {
+        let d = self.dcic();
+        d & (1 << 23) != 0 && d & (if addr & 0x8000_0000 == 0 { 1 << 30 } else { 1 << 29 }) != 0
+    }
+
+    /// Everything that can stop a load or store before it happens. True = an exception
+    /// was started and the load/store must not happen. align is 1 for halfwords, 3 for
+    /// words, 0 for bytes and LWL/LWR/SWL/SWR (those never complain about alignment).
+    ///
+    /// The order and the details come from amidog's psxtest_cpx "BREAK" test, which has the
+    /// answers from a real PS1:
+    /// - The data breakpoint (DCIC bit 25, plus bit 26 for reads / 27 for writes) compares
+    ///   the address with BDA, only the bits that are set in BDAM. LWL and SWL compare the address without its low 2 bits (the
+    ///   word they start at); LWR and SWR the address as it is.
+    /// - A misaligned address is an address error first, but a breakpoint match still
+    ///   sets DCIC's "it happened" bits.
+    /// - Then the breakpoint: with DCIC bit 31 it jumps to the debug handler at 80000040,
+    ///   without it only the status bits are set.
+    /// - Then a bus error for addresses with nothing behind them.
+    fn mem_check(&mut self, addr: u32, align: u32, write: bool, lr: bool) -> bool {
+        let d = self.dcic();
+        let cmp = if lr { addr & !3 } else { addr };
+        let hit = d & (1 << 25) != 0 && d & (if write { 1 << 27 } else { 1 << 26 }) != 0 && self.debug_on(cmp)
+            && break_match(cmp, self.cop0_misc[5], self.cop0_misc[9]);
+        let status = 0b101 | if write { 0b10000 } else { 0b1000 }; // any break, data break, read/write
+        if addr & align != 0 {
+            if hit { self.cop0_misc[7] |= status; }
+            self.badvaddr = addr;
+            self.exception(if write { Exception::StoreAddressError } else { Exception::LoadAddressError });
+            return true;
+        }
+        if hit {
+            self.cop0_misc[7] |= status;
+            if d & (1 << 31) != 0 {
+                self.ce = 0;
+                self.exception_at(Exception::Break, 0x8000_0040, 0xbfc0_0140);
+                return true;
+            }
+        }
+        if nothing_there(crate::bus::physical(addr)) {
+            self.exception(Exception::BusErrorData);
+            return true;
+        }
+        false
+    }
+
+    /// Start an exception: handler is where it goes normally, rom_handler while the BEV bit
+    /// says exceptions go to the BIOS ROM (during boot).
+    fn exception_at(&mut self, e: Exception, handler: u32, rom_handler: u32) {
+        let handler = if self.sr & (1 << 22) != 0 { rom_handler } else { handler };
         // push the kernel/user + interrupt-enable stack (3 levels, 2 bits each)
         let mode = self.sr & 0x3f;
         self.sr = (self.sr & !0x3f) | ((mode << 2) & 0x3f);
-        self.cause = (self.cause & !0x7c) | ((e as u32) << 2);
+        // (a data bus error comes from outside the CPU, after the instruction: CE stays 0)
+        let ce = if e == Exception::BusErrorData { 0 } else { self.ce };
+        self.cause = (self.cause & !0x3000_007c) | ((e as u32) << 2) | (ce << 28);
         if self.delay_slot {
-            // the exception hit a delay slot: return to the branch itself, so it re-runs
+            // the exception hit a delay slot: return to the branch itself, so it re-runs.
+            // TAR (COP0 register 6) remembers where the branch was going: its target, or
+            // the instruction after the delay slot when it wasn't taken (psxtest_cpx "SLOT").
+            self.cop0_misc[6] = self.pc;
             self.epc = self.current_pc.wrapping_sub(4);
             self.cause |= 1 << 31;
             if self.taken_slot { self.cause |= 1 << 30; } else { self.cause &= !(1 << 30); }
@@ -371,7 +477,7 @@ impl Cpu {
             0x20 | 0x21 | 0x23 | 0x24 | 0x25 => {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 let align = match op { 0x21 | 0x25 => 1, 0x23 => 3, _ => 0 };
-                if addr & align != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
+                if self.mem_check(addr, align, false, false) { return; }
                 let size = match op { 0x21 | 0x25 => 2, 0x23 => 4, _ => 1 };
                 self.load_wait(bus, addr, size);
                 let v = match op {
@@ -385,6 +491,7 @@ impl Cpu {
             }
             0x22 | 0x26 => { // LWL / LWR: load the left/right part of an unaligned word
                 let addr = self.reg(rs).wrapping_add(imm_se);
+                if self.mem_check(addr, 0, false, op == 0x22) { return; }
                 // these see a load that's still in flight to the same register
                 let cur = if self.pending.0 == rt as usize { self.pending.1 } else { self.reg(rt) };
                 // only the bytes it needs are read (that matters on a slow 8/16-bit chip)
@@ -412,7 +519,7 @@ impl Cpu {
             0x28 | 0x29 | 0x2b => {
                 let addr = self.reg(rs).wrapping_add(imm_se);
                 let align = match op { 0x29 => 1, 0x2b => 3, _ => 0 };
-                if addr & align != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
+                if self.mem_check(addr, align, true, false) { return; }
                 if self.sr & (1 << 16) != 0 {
                     // cache isolated: writes go to the cache, not memory. The BIOS does this to
                     // empty the instruction cache, so that line is forgotten.
@@ -429,8 +536,9 @@ impl Cpu {
                 }
             }
             0x2a | 0x2e => { // SWL / SWR
-                if self.sr & (1 << 16) != 0 { return; }
                 let addr = self.reg(rs).wrapping_add(imm_se);
+                if self.mem_check(addr, 0, true, op == 0x2a) { return; }
+                if self.sr & (1 << 16) != 0 { return; }
                 let v = self.reg(rt);
                 let a = addr & !3;
                 let mem = bus.read32(a);
@@ -455,7 +563,7 @@ impl Cpu {
             0x32 => { // LWC2: load a GTE data register
                 if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
-                if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::LoadAddressError); }
+                if self.mem_check(addr, 3, false, false) { return; }
                 self.load_wait(bus, addr, 4);
                 let v = bus.read32(addr);
                 self.gte.write_data(rt, v);
@@ -463,14 +571,19 @@ impl Cpu {
             0x3a => { // SWC2: store a GTE data register
                 if !self.cop_usable(2) { return self.exception(Exception::CoprocessorUnusable); }
                 let addr = self.reg(rs).wrapping_add(imm_se);
-                if addr & 3 != 0 { self.badvaddr = addr; return self.exception(Exception::StoreAddressError); }
+                if self.mem_check(addr, 3, true, false) { return; }
                 if self.sr & (1 << 16) != 0 { return; }
-                Self::wait_until(bus, self.gte_ready);
+                Self::wait_for_gte(bus, self.gte_ready);
                 bus.queue_write(addr, 4);
                 bus.write32(addr, self.gte.read_data(rt));
             }
-            // LWC0/1/3, SWC0/1/3: nothing to load into, but allowed when that coprocessor is enabled
-            0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => { if !self.cop_usable(op & 3) { self.exception(Exception::CoprocessorUnusable); } }
+            // LWC0/1/3, SWC0/1/3: nothing to load into, but allowed when that coprocessor is
+            // enabled. The address is still checked like a real load/store's (psxtest_cpx).
+            0x30 | 0x31 | 0x33 | 0x38 | 0x39 | 0x3b => {
+                if !self.cop_usable(op & 3) { return self.exception(Exception::CoprocessorUnusable); }
+                let addr = self.reg(rs).wrapping_add(imm_se);
+                self.mem_check(addr, 3, op >= 0x38, false);
+            }
             _ => self.exception(Exception::ReservedInstruction),
         }
     }
@@ -492,7 +605,7 @@ impl Cpu {
             0x04 => { // MTC0
                 let v = self.reg(rt);
                 match rd {
-                    12 => self.sr = v,
+                    12 => { self.sr = v; self.irq_wait = true; }
                     13 => self.cause = (self.cause & !0x300) | (v & 0x300), // only the 2 software interrupt bits
                     3 | 5 | 6 | 7 | 9 | 11 => self.cop0_misc[rd as usize] = v,
                     _ => {}
@@ -514,7 +627,7 @@ impl Cpu {
 
     /// Start a GTE command. A new command waits for the last one to finish.
     fn gte_command(&mut self, ins: u32, bus: &mut Bus) {
-        Self::wait_until(bus, self.gte_ready);
+        Self::wait_for_gte(bus, self.gte_ready);
         self.gte.command(ins);
         self.gte_ready = bus.now + gte_cycles(ins & 0x3f);
     }
@@ -527,8 +640,8 @@ impl Cpu {
         }
         match rs {
             // reading a GTE register while it's still busy waits for the answer
-            0x00 => { Self::wait_until(bus, self.gte_ready); let v = self.gte.read_data(rd); self.delayed_load(rt, v); } // MFC2
-            0x02 => { Self::wait_until(bus, self.gte_ready); let v = self.gte.read_ctrl(rd); self.delayed_load(rt, v); } // CFC2
+            0x00 => { Self::wait_for_gte(bus, self.gte_ready); let v = self.gte.read_data(rd); self.delayed_load(rt, v); } // MFC2
+            0x02 => { Self::wait_for_gte(bus, self.gte_ready); let v = self.gte.read_ctrl(rd); self.delayed_load(rt, v); } // CFC2
             0x04 => self.gte.write_data(rd, self.reg(rt)), // MTC2
             0x06 => self.gte.write_ctrl(rd, self.reg(rt)), // CTC2
             _ => self.exception(Exception::ReservedInstruction),
@@ -573,7 +686,16 @@ fn gte_cycles(op: u32) -> u64 {
     }
 }
 
+/// Does a breakpoint address match? Only the bits set in the mask are compared (psx-spx).
+fn break_match(addr: u32, at: u32, mask: u32) -> bool { (addr ^ at) & mask == 0 }
+
+/// Physical addresses with no chip wired to them at all: past the first 512MB
+/// (0x20000000-0x7FFFFFFF, and 0xC0000000 up apart from the cache control register at
+/// FFFE0130). Reading, writing or running code there is a bus error on a real PS1
+/// (amidog's psxtest_cpx: jumps to 0x4004AAA0, loads/stores at 0x4..., 0x6... and 0xC...).
+fn nothing_there(p: u32) -> bool { p >= 0x2000_0000 && p & 0xffff_fe00 != 0xfffe_0000 }
+
 // ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
 crate::snap!(Cpu { regs, hi, lo, pc, next_pc, current_pc, load, pending, written, branch, delay_slot,
-    branch_taken, taken_slot, sr, cause, epc, badvaddr, cop0_misc, gte, cycles, icache, muldiv_ready, gte_ready }
-    skip { trace });
+    branch_taken, taken_slot, sr, cause, irq_wait, epc, badvaddr, cop0_misc, gte, cycles, icache, muldiv_ready, gte_ready }
+    skip { trace, ce });
