@@ -60,7 +60,8 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v0.')
+    # still runs if a Linux/macOS build failed or never got a machine; the Windows build is required
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v0.') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -75,6 +76,7 @@ jobs:
           VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
           if [ "v$VER" != "$GITHUB_REF_NAME" ]; then echo "tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $VER"; exit 1; fi
           case "$VER" in 0.*) ;; *) echo "only 0.x betas are made here"; exit 1;; esac
+          ls dist/*-windows-x64.zip || { echo "the Windows build is missing"; exit 1; }
           cat > notes.md <<'NOTES'
           PSXP @VER@ **beta**: playable, still closing its last gaps. Part of [fROM0](https://github.com/SamuelArther/fROM0).
 
