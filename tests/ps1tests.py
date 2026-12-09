@@ -56,10 +56,6 @@ TESTS = [
     #     spu/ram-sandbox, spu/stereo, spu/test, spu/toolbox: no capture from a real console
     #     to compare with (only a screenshot of the benchmark's random triangles, or nothing
     #     at all). gte-fuzz's capture is checked by a unit test in src/gte.rs instead.
-    #   mdec/step-by-step-log: NOT DONE YET. Its capture is from a different build (other
-    #     addresses), and apart from those our log differs in one place: after the last
-    #     brightness block of a macroblock, the real MDEC shows "current block 4" (Cr) for 8
-    #     more reads before "5"; ours goes to 5 straight away.
     # MDEC tests: VRAM compared bit for bit with the real capture (see tests/mdeccmp.py for
     # why frame-15bit/frame-24bit without DMA are left out). The movie captures are a photo
     # of the screen in the middle of the movie, once the 65th (15-bit) or 63rd (24-bit) frame
@@ -69,6 +65,7 @@ TESTS = [
     # capture from strip read 1035 to 1041 with Sony's BIOS and 1033 to 1040 with ours
     # (15-bit), 1003-1010 and 1000-1008 (24-bit). So the runs stop at the 14th strip read of
     # that frame ('readDecodedDma(' printed 1038 / 1006 times), inside both windows.
+    ('mdec/step-by-step-log',  'mdec/step-by-step-log/step-by-step-log.exe',     'log', 100_000_000, None),
     ('mdec/8bit',              'mdec/8bit/8bit.exe',                              'mdec', 30_000_000, '8bit/vram.png'),
     ('mdec/4bit',              'mdec/4bit/4bit.exe',                              'mdec', 30_000_000, '4bit/vram.png'),
     ('mdec/frame-15bit-dma',   'mdec/frame/frame-15bit-dma.exe',                  'mdec', 60_000_000, 'frame/vram-15bit.png'),
@@ -372,7 +369,14 @@ OPEN_BUS = {'cpu/io-access-bitwidth': ['EXPANSION3 (', 'I_MASK     (0x1f801074) 
 #   cdrom/disc-swap: the capture's last line "> Disc inserted?" isn't in disc-swap.exe at all
 #   (no such string in the file); at that point this build prints "> Disc detected" (the
 #   capture came from an older build of the test).
-OTHER_BUILD = {'cdrom/disc-swap': {'> Disc inserted?': '> Disc detected'}}
+#   mdec/step-by-step-log: the capture's build keeps its tables 0x558 bytes later in memory
+#   than step-by-step-log.exe does, so the three lines that print table addresses differ.
+OTHER_BUILD = {'cdrom/disc-swap': {'> Disc inserted?': '> Disc detected'},
+               'mdec/step-by-step-log': {
+                   'mdec_quantTable(addr=0x80013ba4, color=1)... ok': 'mdec_quantTable(addr=0x8001364c, color=1)... ok',
+                   'mdec_idctTable(addr=0x80013c24)... ok': 'mdec_idctTable(addr=0x800136cc)... ok',
+                   'mdec_decode(addr=0x800137a4, length=0x400, colorDepth=3, outputSigned=0, setBit15=0)...':
+                       'mdec_decode(addr=0x8001324c, length=0x400, colorDepth=3, outputSigned=0, setBit15=0)...'}}
 
 # Lines where the real console itself can print either of two things (a race inside the test).
 #   cdrom/disc-swap "Got IRQ 5 ..., status": the wait loop calls CdSync(1, &status), which

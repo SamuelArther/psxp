@@ -56,6 +56,15 @@ const ZAGZIG: [u8; 64] = {
 /// spot between the color converter and the FIFO.)
 const OUT_FIFO_WORDS: usize = 49;
 
+/// After a new (colored) macroblock's Cr block is decoded, the status keeps saying "Cr"
+/// (block 4) until the output FIFO holds at most this many words (plus the one in the read
+/// register). Measured from the step-by-step test's real-hardware log: the Cr data (and even
+/// the start of Cb) is taken in as soon as the last brightness block of the macroblock
+/// before has gone into the FIFO, but the status says "Cr" for 8 more reads, and only then
+/// "Cb". That's when 41 words are left to read: 40 in the FIFO and 1 in the read register.
+/// (Probably a step inside the chip we can't see; only the status shows it.)
+const NEW_MACROBLOCK_ROOM: usize = 40;
+
 /// A word of decoded pixels, plus where it belongs in its 16x16 macroblock (DMA uses that
 /// to put the four 8x8 brightness blocks side by side in RAM).
 #[derive(Clone, Copy, Default, Debug)]
@@ -123,6 +132,9 @@ pub struct Mdec {
     cb: [i16; 64],
     /// A finished brightness block that has to wait because the color converter is busy.
     held: Option<(u8, [i16; 64])>,
+    /// True while the status still says "Cr" after the Cr block is done (see
+    /// NEW_MACROBLOCK_ROOM).
+    cr_wait: bool,
 
     // ---- output side ----
     /// The color converter: pixel words of one block, waiting to fit into the output FIFO.
@@ -172,6 +184,7 @@ impl Mdec {
             cr: [0; 64],
             cb: [0; 64],
             held: None,
+            cr_wait: false,
             conv: VecDeque::new(),
             conv_block: 0,
             fifo_out: VecDeque::new(),
@@ -238,6 +251,7 @@ impl Mdec {
     /// black-and-white is always 4.)
     fn current_block(&self) -> u8 {
         if !self.conv.is_empty() { return self.conv_block; }
+        if self.cr_wait { return 4; }
         if self.mono() { 4 } else { [4, 5, 0, 1, 2, 3][self.blk_n as usize] }
     }
 
@@ -312,6 +326,7 @@ impl Mdec {
                 self.blk_n = if self.mono() { 2 } else { 0 };
                 self.in_block = false;
                 self.held = None;
+                self.cr_wait = false;
             }
             2 => {
                 // MDEC(2): 64 bytes of brightness table, and another 64 if bit 0 says "color too"
@@ -381,6 +396,8 @@ impl Mdec {
                 self.convert(n, &y);
                 continue;
             }
+            // the status stops saying "Cr" once the output FIFO is low enough
+            if self.cr_wait && self.fifo_out.len() <= NEW_MACROBLOCK_ROOM { self.cr_wait = false; }
             if !self.in_locked { return; }
             let Some(&h) = self.fifo_in.front() else {
                 // used up the whole chunk: the CPU/DMA may write the next one
@@ -450,7 +467,11 @@ impl Mdec {
             return;
         }
         match self.blk_n {
-            0 => self.cr = out,
+            0 => {
+                self.cr = out;
+                // the status keeps saying "Cr" for a while (see NEW_MACROBLOCK_ROOM)
+                self.cr_wait = self.fifo_out.len() > NEW_MACROBLOCK_ROOM;
+            }
             1 => self.cb = out,
             n => self.give_y(n, out),
         }
@@ -655,7 +676,7 @@ impl crate::bus::Bus {
 
 // ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
 crate::snap!(Mdec { dma_in_on, dma_out_on, cmd, cmd_word, words_left, status_low, params, fifo_in, in_locked,
-    blk_n, in_block, coef, k, q_scale, cr, cb, held, conv, conv_block, fifo_out, latch, last_read, iq_y, iq_uv,
+    blk_n, in_block, coef, k, q_scale, cr, cb, held, cr_wait, conv, conv_block, fifo_out, latch, last_read, iq_y, iq_uv,
     scale, moved, dma_pos, dma_left_at });
 crate::snap!(OutWord { v, block, word });
 crate::snap_list!(OutWord; VecDeque<OutWord>);
