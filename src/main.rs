@@ -179,10 +179,13 @@ fn main() {
         if let Err(e) = cdrom::insert(&mut bus.cdrom, a) { eprintln!("couldn't open the disc {a}: {e}"); std::process::exit(1); }
         println!("[psxp] disc inserted: {a}");
     }
-    // PSXP_DISC: a disc to have in the drive while a test program runs (cdrom tests)
-    if let Some(d) = std::env::var("PSXP_DISC").ok().filter(|d| !d.is_empty() && !is_disc) {
-        if let Err(e) = cdrom::insert(&mut bus.cdrom, &d) { eprintln!("couldn't open the disc {d}: {e}"); std::process::exit(1); }
-        println!("[psxp] disc inserted: {d}");
+    // PSXP_DISC: a disc to have in the drive while a test program runs (cdrom tests). It
+    // goes in when the program starts, already spinning, like a test started from a serial
+    // cable with a disc sitting in the drive: the BIOS hasn't read anything from it (some
+    // tests check exactly that, e.g. cdrom/getloc's "GetlocL fails after the first reset").
+    let test_disc = std::env::var("PSXP_DISC").ok().filter(|d| !d.is_empty() && !is_disc);
+    if let Some(d) = &test_disc {
+        if let Err(e) = disc::open(d) { eprintln!("couldn't open the disc {d}: {e}"); std::process::exit(1); }
     }
     let mut exe = third.filter(|_| !is_disc).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
     if exe.is_some() { note_fast_boot(&mut bus, &bios); }
@@ -200,7 +203,21 @@ fn main() {
     let stop_text = std::env::var("PSXP_STOP_TEXT").unwrap_or_default();
     let stop_count: usize = std::env::var("PSXP_STOP_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(1);
     let mut seen = 0;
+    // PSXP_LID_PROMPTS=1: act like the person sitting at the console when a test asks them to
+    // open or close the lid ("*** Open the shell now ***"): open it 1 second after the
+    // request, and close it (with the same disc, PSXP_DISC) 2 seconds after that request.
+    let lid_prompts = std::env::var_os("PSXP_LID_PROMPTS").is_some();
+    let mut lid_due: Option<(u64, bool)> = None; // (when, open?)
+    const SECOND: u64 = 33_868_800;
     while cpu.cycles < limit {
+        if let Some((_, open)) = lid_due.filter(|(t, _)| cpu.cycles >= *t) {
+            lid_due = None;
+            if open { bus.cdrom.open_lid(); } else {
+                let d = std::env::var("PSXP_DISC").ok().and_then(|d| disc::open(&d).ok());
+                bus.cdrom.close_lid(d);
+            }
+            println!("\n[psxp] {} the lid", if open { "opened" } else { "closed" });
+        }
         let pc = cpu.pc & 0x1fff_ffff;
         // BIOS functions are called by jumping to 0xA0/0xB0/0xC0 with the function number in t1
         if bios_trace && (pc == 0xa0 || pc == 0xb0 || pc == 0xc0) && !(cpu.regs[9] == 0x3c || cpu.regs[9] == 0x3d) {
@@ -210,6 +227,10 @@ fn main() {
         let putchar = (pc == 0xa0 && cpu.regs[9] == 0x3c || pc == 0xb0 && cpu.regs[9] == 0x3d).then(|| cpu.regs[4] as u8 as char);
         if pc == 0x0003_0000 {
             println!("\n[psxp] BIOS finished booting after {} instructions", cpu.cycles);
+            if let Some(d) = &test_disc {
+                cdrom::insert(&mut bus.cdrom, d).expect("couldn't open the disc");
+                println!("[psxp] disc inserted: {d}");
+            }
             if let Some(e) = exe.take() { load_exe(&e, &mut cpu, &mut bus); }
         }
         // (the CPU tells the bus how many cycles each instruction took)
@@ -220,6 +241,8 @@ fn main() {
         if let Some(c) = putchar.filter(|_| !interrupted_at(&cpu, pc)) {
             print!("{c}");
             bus.tty.push(c);
+            if lid_prompts && bus.tty.ends_with("Open the shell now") { lid_due = Some((cpu.cycles + SECOND, true)); }
+            if lid_prompts && bus.tty.ends_with("Close the shell now") { lid_due = Some((cpu.cycles + 2 * SECOND, false)); }
             if !stop_text.is_empty() && bus.tty.ends_with(&stop_text) {
                 seen += 1;
                 if seen == stop_count { break; }

@@ -308,6 +308,34 @@ impl Disc for Image {
     }
 }
 
+/// "blank:mm:ss:ff": a made-up data disc for the CD-ROM tests, whose lead-out (the end of the
+/// data) is at mm:ss:ff. Every sector is a Mode 2 sector with real sync bytes and its own
+/// address in the header, and zeros for data. Nothing is stored: each sector is made when it's
+/// read, so a 70-minute disc costs nothing (as a .bin it would be 745 MB).
+pub struct BlankDisc { tracks: Vec<Track>, length: u32 }
+
+impl BlankDisc {
+    pub fn new(leadout: &str) -> std::io::Result<Self> {
+        let end = msf_text(leadout);
+        if end <= 150 { return Err(std::io::Error::other("blank disc: give the lead-out as mm:ss:ff, after 00:02:00")); }
+        Ok(BlankDisc { tracks: vec![Track { number: 1, audio: false, start: 0 }], length: end - 150 })
+    }
+}
+
+impl Disc for BlankDisc {
+    fn tracks(&self) -> &[Track] { &self.tracks }
+    fn info(&self) -> String { "made-up blank data disc (for tests)".into() }
+    fn length(&self) -> u32 { self.length }
+    fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
+        out.fill(0);
+        let a = lba + 150; // the data area starts at 00:02:00
+        let bcd = |v: u32| ((v / 10) << 4 | v % 10) as u8;
+        out[1..11].fill(0xff); // sync: 00, ten FFs, 00
+        out[12..16].copy_from_slice(&[bcd(a / 4500), bcd(a / 75 % 60), bcd(a % 75), 2]);
+        Ok(())
+    }
+}
+
 /// The kinds of disc image we can open.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Format { Cue, Bin, Iso, Chd, Pbp, M3u }
@@ -400,6 +428,7 @@ pub fn open(arg: &str) -> std::io::Result<Box<dyn Disc + Send>> {
         let d = windows_drive::WindowsDrive::open(a)?;
         return Ok(Box::new(Background::new(Box::new(d))));
     }
+    if let Some(msf) = arg.strip_prefix("blank:") { return Ok(Box::new(BlankDisc::new(msf)?)); }
     let (p, number) = split_disc_number(arg);
     let path = std::path::Path::new(p);
     let err = |e: String| std::io::Error::other(e);

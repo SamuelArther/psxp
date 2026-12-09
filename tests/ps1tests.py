@@ -34,6 +34,9 @@ TESTS = [
     ('spu/memory-transfer',    'spu/memory-transfer/memory-transfer.exe',         'log', 100_000_000, None),
     ('timers',                 'timers/timers.exe',                               'timers', 1_500_000_000, 0.10),
     ('cdrom/timing',           'cdrom/timing/timing.exe',                         'cdtiming', 1_500_000_000, 0.25),
+    ('cdrom/getloc',           'cdrom/getloc/getloc.exe',                         'getloc', 300_000_000, 8),
+    # (asks a person to open and close the lid: PSXP_LID_PROMPTS does that, see run_one)
+    ('cdrom/disc-swap',        'cdrom/disc-swap/disc-swap.exe',                   'log', 300_000_000, None),
     ('gpu/clipping',           'gpu/clipping/clipping.exe',                       'vram', 30_000_000, None),
     ('gpu/clut-cache',         'gpu/clut-cache/clut-cache.exe',                   'vram', 30_000_000, None),
     ('gpu/lines',              'gpu/lines/lines.exe',                             'vram', 29_000_000, None),  # (30M stops mid-frame)
@@ -141,6 +144,7 @@ def run_one(exe, bios, t):
     if kind in ('vram', 'mdec'): args.append(ppm)
     env = dict(os.environ, PSXP_HIDDEN='1')
     if name.startswith('cdrom/'): env['PSXP_DISC'] = test_disc()  # these need a disc in the drive
+    if name == 'cdrom/disc-swap': env['PSXP_LID_PROMPTS'] = '1'  # open/close the lid when asked
     if kind == 'mdec' and isinstance(extra, tuple):
         extra, env['PSXP_STOP_COUNT'] = extra[0], str(extra[1])
         env['PSXP_STOP_TEXT'] = 'readDecodedDma('
@@ -164,6 +168,8 @@ def run_one(exe, bios, t):
     if kind == 'timing':
         ok, why = close_enough(name, ours, ref, extra)
         return name, ok, why
+    if kind == 'getloc':
+        return (name, *getloc_match(ours, ref, extra))
     if kind == 'cdtiming':
         ok, why = cd_timing_match(ours, ref, extra)
         return name, ok, why
@@ -184,23 +190,44 @@ def run_one(exe, bios, t):
     return name, True, 'matches the real console'
 
 def test_disc():
-    """A plain data disc for the CD-ROM tests (they read sectors near the start, the data
-    doesn't matter): 1 minute of Mode 2 sectors, each with its real sync bytes and address
-    header, as a .cue/.bin. Made once, in tests/out."""
-    out = os.path.join(ROOT, 'tests', 'out', 'disc')
-    cue = os.path.join(out, 'blank.cue')
-    if os.path.exists(cue): return cue
-    os.makedirs(out, exist_ok=True)
-    bcd = lambda v: (v // 10) << 4 | v % 10
-    with open(os.path.join(out, 'blank.bin'), 'wb') as f:
-        for lba in range(4500):
-            a = lba + 150  # the first sector of the data track is at 00:02:00
-            sector = bytearray(2352)
-            sector[0:12] = b'\x00' + b'\xff' * 10 + b'\x00'
-            sector[12:16] = bytes([bcd(a // 4500), bcd(a // 75 % 60), bcd(a % 75), 2])
-            f.write(sector)
-    with open(cue, 'w') as f: f.write('FILE "blank.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n')
-    return cue
+    """A plain data disc for the CD-ROM tests (the data doesn't matter): PSXP's made-up
+    "blank" disc of Mode 2 sectors, each with its real sync bytes and address header. It is
+    as long as the disc in the real-hardware capture of cdrom/getloc: that log shows its
+    lead-out (track AA) starting at 74:00:03 - 03:34:62 = 70:25:16."""
+    return 'blank:70:25:16'
+
+MSF = re.compile(r'\[(\d\d):(\d\d):(\d\d)\]')
+
+def getloc_match(ours, ref, tol):
+    """cdrom/getloc asks the drive where its laser is (GetlocL, GetlocP) after resets, seeks
+    and reads. The laser never stops exactly on a spot: after a seek it lands a few sectors
+    early (psx-spx: SeekL leaves it "at around N-8..N-0"), and while paused it keeps jumping
+    back and re-reading. The capture itself shows this: the two resets leave it at 00:01:68
+    and 00:01:67, and right after seeking to 00:02:16, GetlocP says 00:02:11. So every
+    [mm:ss:ff] only has to be within `tol` sectors of the real one. Everything else
+    (IRQs, status bytes, track, index, mode, which calls work and which fail) must match
+    exactly, and no '!' line (the test's own "this is wrong") may appear.
+    One exception: the "absolute" time of GetlocP lines is only compared to the second, not
+    the frame. This build of the test can't print that frame: its CD library reads at most 7
+    response bytes (the loop at 800115A0..800115D4 in getloc.exe stops when its counter
+    reaches 7), and GetlocP's frame is byte 8, so the test prints whatever was left in its
+    buffer. The capture prints real frames, so it was made with another build."""
+    bad = [l for l in ours if l.startswith('!')]
+    if bad: return False, bad[0]
+    if len(ours) < len(ref): return False, f'only {len(ours)} of {len(ref)} lines'
+    worst = 0
+    for a, b in zip(ours, ref):
+        if MSF.sub('[]', a) != MSF.sub('[]', b): return False, f'line differs: {a!r} vs {b!r}'
+        ma, mb = MSF.findall(a), MSF.findall(b)
+        for k, (x, y) in enumerate(zip(ma, mb)):
+            x, y = [int(v) for v in x], [int(v) for v in y]
+            if 'GetlocP' in b and k == 1:
+                if abs((x[0] * 60 + x[1]) - (y[0] * 60 + y[1])) > 1: return False, f'{a!r} vs {b!r}'
+                continue
+            d = abs(((x[0] * 60 + x[1]) * 75 + x[2]) - ((y[0] * 60 + y[1]) * 75 + y[2]))
+            worst = max(worst, d)
+            if d > tol: return False, f'{d} sectors off: {a!r} vs {b!r}'
+    return True, f'worst {worst} sectors off'
 
 def cd_timing_match(ours, ref, tol):
     """cdrom/timing measures how long the drive takes to answer. A real drive is a little
@@ -329,8 +356,25 @@ def gpustat_any_line(l):
 OPEN_BUS = {'cpu/io-access-bitwidth': ['EXPANSION3 (', 'I_MASK     (0x1f801074)   0x1234', 'T0_TARGET  (0x1f801108)   0x1234',
                                        'SIO_CTRL   (0x1f80105a)   0xc0c0']}
 
+# Lines of a capture that this build of a test can't print, with what it prints instead.
+#   cdrom/disc-swap: the capture's last line "> Disc inserted?" isn't in disc-swap.exe at all
+#   (no such string in the file); at that point this build prints "> Disc detected" (the
+#   capture came from an older build of the test).
+OTHER_BUILD = {'cdrom/disc-swap': {'> Disc inserted?': '> Disc detected'}}
+
+# Lines where the real console itself can print either of two things (a race inside the test).
+#   cdrom/disc-swap "Got IRQ 5 ..., status": the wait loop calls CdSync(1, &status), which
+#   copies the status byte first (800104EC..80010510 in disc-swap.exe) and reads which
+#   interrupt came second (80010514). When the lid-open interrupt lands between those two
+#   reads, the loop ends with IRQ 5 but the status from before it (02h, motor on) instead of
+#   the interrupt's own (01h). Where the interrupt lands depends on when the person opens the
+#   lid, so both are what a real PS1 prints.
+EITHER = {'cdrom/disc-swap': {'> Got IRQ 5 (expected 5), status 0x01': '> Got IRQ 5 (expected 5), status 0x02'}}
+
 def same_line(name, a, b):
     if a == b: return True
+    if OTHER_BUILD.get(name, {}).get(b) == a: return True
+    if EITHER.get(name, {}).get(b) == a: return True
     if name == 'cpu/io-access-bitwidth' and gpustat_any_line(a) == gpustat_any_line(b): return True
     return any(b.startswith(p) and a[:12] == b[:12] for p in OPEN_BUS.get(name, []))
 

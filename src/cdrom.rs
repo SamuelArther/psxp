@@ -50,10 +50,21 @@ const STOP_STOPPED: i64 = 0x1d7b;
 // stat bits (the byte most answers start with)
 const STAT_ERROR: u8 = 0x01;
 const STAT_MOTOR: u8 = 0x02;
+/// "seek error": the laser couldn't find the spot it was sent to (the motor stops too)
+const STAT_SEEK_ERROR: u8 = 0x04;
 const STAT_SHELL_OPEN: u8 = 0x10;
 const STAT_READING: u8 = 0x20;
 const STAT_SEEKING: u8 = 0x40;
 const STAT_PLAYING: u8 = 0x80;
+
+/// How far past the end of the last track (into the "lead-out") the laser can still find its
+/// way. In the real-hardware capture of ps1-tests cdrom/getloc, the disc's lead-out starts at
+/// 70:25:16; a seek to 74:00:00 (3:35 later) still works and reads lead-out sectors, a seek to
+/// 74:30:00 (4:05 later) fails. So: 4 minutes.
+const LEADOUT_READABLE: i32 = 4 * 60 * 75;
+/// Where Init leaves the laser: just before the first track, at 00:01:70. (The capture above
+/// shows the drive sitting at 00:01:67..00:01:72 right after Init.)
+const INIT_SPOT: i32 = -5;
 
 // mode bits (set by the Setmode command)
 const MODE_AUTOPAUSE: u8 = 0x02;
@@ -112,16 +123,20 @@ pub struct CdRom {
     drive: Drive,
     drive_timer: i64,
     /// where Setloc pointed (LBA), and whether the next read/play should go there first
-    setloc: u32,
+    setloc: i32,
     setloc_pending: bool,
-    /// the sector under the laser
-    lba: u32,
+    /// the sector under the laser. LBA 0 is 00:02:00, where the first track starts; the
+    /// 2-second gap before it (00:00:00 to 00:01:74) is -150..-1.
+    lba: i32,
     /// sectors that have arrived but the CPU hasn't been told about yet (it was busy)
     sectors: VecDeque<Box<[u8; RAW_SECTOR]>>,
     /// the last sector that was handed to the CPU (what "want data" loads)
     current: Box<[u8; RAW_SECTOR]>,
     /// the last data sector's header + subheader (for GetlocL)
     last_header: [u8; 8],
+    /// has the drive read a data sector's header since this disc went in? (until then GetlocL
+    /// has nothing to give and fails)
+    header_valid: bool,
     filter_file: u8,
     filter_channel: u8,
     muted: bool,
@@ -176,6 +191,7 @@ impl CdRom {
             sectors: VecDeque::new(),
             current: Box::new([0; RAW_SECTOR]),
             last_header: [0; 8],
+            header_valid: false,
             filter_file: 0,
             filter_channel: 0,
             muted: false,
@@ -200,6 +216,7 @@ impl CdRom {
         let text = String::from_utf8_lossy(&lic).to_string();
         self.region = if text.contains("Amer") { *b"SCEA" } else if text.contains("Euro") { *b"SCEE" } else { *b"SCEI" };
         self.disc = Some(d);
+        self.header_valid = false;
         // the drive spins up on its own when the lid closes
         self.stat = STAT_MOTOR;
         self.drive = Drive::Idle;
@@ -222,6 +239,7 @@ impl CdRom {
         self.halt();
         self.second = None;
         self.disc = None;
+        self.header_valid = false;
         self.toc_timer = 0;
         self.stat = STAT_SHELL_OPEN | (self.stat & STAT_MOTOR);
     }
@@ -236,7 +254,8 @@ impl CdRom {
             let text = String::from_utf8_lossy(&lic).to_string();
             self.region = if text.contains("Amer") { *b"SCEA" } else if text.contains("Euro") { *b"SCEE" } else { *b"SCEI" };
             self.disc = Some(d);
-            self.stat |= STAT_MOTOR;
+            // the motor only shows as on once the disc has spun up (the real-hardware log of
+            // cdrom/disc-swap reads stat 00h right after the lid shuts on a disc)
             self.toc_timer = CPU_HZ;
             self.lba = 0;
         } else {
@@ -359,7 +378,7 @@ impl CdRom {
     }
 
     fn stat_byte(&self) -> u8 {
-        let mut s = self.stat & (STAT_MOTOR | STAT_SHELL_OPEN | STAT_ERROR);
+        let mut s = self.stat & (STAT_MOTOR | STAT_SEEK_ERROR | STAT_SHELL_OPEN | STAT_ERROR);
         match self.drive {
             Drive::Seeking { .. } => s |= STAT_SEEKING,
             Drive::Reading => s |= STAT_READING,
@@ -396,7 +415,7 @@ impl CdRom {
                     let a = self.ok();
                     if let Some(&t) = p.first().filter(|&&t| t != 0) {
                         if let Some(tr) = self.disc.as_ref().unwrap().tracks().iter().find(|x| x.number == bcd(t)) {
-                            self.setloc = tr.start; self.setloc_pending = true;
+                            self.setloc = tr.start as i32; self.setloc_pending = true;
                         }
                     }
                     self.begin(AfterSeek::Play);
@@ -438,6 +457,14 @@ impl CdRom {
                 self.mode = 0x20;
                 self.stat = if self.lid_open || self.disc.is_none() { STAT_SHELL_OPEN } else { STAT_MOTOR };
                 self.muted = false;
+                // the laser goes back to the start of the disc. If it has read data headers
+                // before, it reads the one there too (GetlocL works straight away); if not
+                // (a disc nothing has read yet), GetlocL still fails afterwards.
+                self.lba = INIT_SPOT;
+                if self.header_valid && self.disc.is_some() {
+                    let mut raw = [0u8; RAW_SECTOR];
+                    if self.sector_at(INIT_SPOT, &mut raw).is_ok() { self.last_header.copy_from_slice(&raw[12..20]); }
+                }
                 self.later(INIT_COMPLETE, 2);
                 a
             }
@@ -450,12 +477,28 @@ impl CdRom {
             }
             0x0e => { self.mode = p.first().copied().unwrap_or(0); self.ok() } // Setmode
             0x0f => Answer { int: 3, bytes: vec![self.stat_byte(), self.mode, 0, self.filter_file, self.filter_channel] }, // Getparam
-            0x10 => Answer { int: 3, bytes: self.last_header.to_vec() }, // GetlocL
-            0x11 => { // GetlocP: where the laser is, relative to the track and to the disc
-                let (track, start) = self.track_at(self.lba);
-                let rel = lba_to_msf_raw(self.lba.saturating_sub(start));
-                let abs = lba_to_msf(self.lba);
-                Answer { int: 3, bytes: vec![to_bcd(track), 1, to_bcd(rel.0), to_bcd(rel.1), to_bcd(rel.2), to_bcd(abs.0), to_bcd(abs.1), to_bcd(abs.2)] }
+            // GetlocL: the header + subheader of the last data sector the laser read. Fails
+            // ("not ready", 80h) when it hasn't read one yet, while seeking, while playing
+            // audio, and with the motor stopped. (These failures send the plain stat byte,
+            // without the error bit: the real-hardware log of cdrom/getloc shows
+            // "IRQ = 5, status = 0x02".)
+            0x10 => {
+                let seeking = matches!(self.drive, Drive::Seeking { .. });
+                if no_disc || !self.header_valid || seeking || self.drive == Drive::Playing || self.stat & STAT_MOTOR == 0 {
+                    Answer { int: 5, bytes: vec![self.stat_byte(), 0x80] }
+                } else {
+                    Answer { int: 3, bytes: self.last_header.to_vec() }
+                }
+            }
+            // GetlocP: where the laser is (from the disc's "subchannel Q" timecode): track,
+            // index, time inside the track, time on the disc. Needs a spinning disc.
+            0x11 => {
+                if no_disc || self.stat & STAT_MOTOR == 0 { Answer { int: 5, bytes: vec![self.stat_byte(), 0x80] } } else {
+                    let (track, index, rel) = self.position();
+                    let rel = lba_to_msf_raw(rel);
+                    let abs = lba_to_msf(self.lba);
+                    Answer { int: 3, bytes: vec![track, index, to_bcd(rel.0), to_bcd(rel.1), to_bcd(rel.2), to_bcd(abs.0), to_bcd(abs.1), to_bcd(abs.2)] }
+                }
             }
             0x12 => { let a = self.ok(); self.later(INIT_DONE, 2); a } // SetSession
             0x13 => { // GetTN: first and last track numbers
@@ -471,7 +514,7 @@ impl CdRom {
                     Some(d) => {
                         let lba = if n == 0 { Some(d.length()) } else { d.tracks().iter().find(|t| t.number == n).map(|t| t.start) };
                         match lba {
-                            Some(l) => { let (m, s, _) = lba_to_msf(l); Answer { int: 3, bytes: vec![self.stat_byte(), to_bcd(m), to_bcd(s)] } }
+                            Some(l) => { let (m, s, _) = lba_to_msf(l as i32); Answer { int: 3, bytes: vec![self.stat_byte(), to_bcd(m), to_bcd(s)] } }
                             None => self.error(0x10),
                         }
                     }
@@ -540,7 +583,7 @@ impl CdRom {
             // seeks on the real thing take roughly 1/10th of a second plus more for long jumps
             self.drive_timer = seek_time(dist);
             self.lba = self.setloc;
-            if let Some(d) = self.disc.as_mut() { d.hint(self.lba); }
+            if let Some(d) = self.disc.as_mut() { if self.lba >= 0 { d.hint(self.lba as u32); } }
             self.drive = Drive::Seeking { then };
         } else {
             self.drive = if then == AfterSeek::Play { Drive::Playing } else { Drive::Reading };
@@ -549,10 +592,44 @@ impl CdRom {
         self.report_count = 0;
     }
 
-    fn track_at(&self, lba: u32) -> (u8, u32) {
-        self.disc.as_ref()
-            .and_then(|d| d.tracks().iter().rev().find(|t| t.start <= lba).map(|t| (t.number, t.start)))
-            .unwrap_or((1, 0))
+    /// Where the laser is, the way the disc's timecode says it: (track number in BCD, index,
+    /// sectors into the track).
+    ///   - in a track: index 1, counting up from the track's start
+    ///   - in the gap before the first track: index 0, counting DOWN to the track's start
+    ///     (00:01:68 is "00:00:06": 7 sectors before 00:02:00, and the last gap sector is 0)
+    ///   - after the last track: the lead-out, track "AA", counting up from where it starts
+    fn position(&self) -> (u8, u8, u32) {
+        let Some(d) = self.disc.as_ref() else { return (1, 1, 0) };
+        let len = d.length() as i32;
+        if self.lba >= len { return (0xaa, 1, (self.lba - len) as u32); }
+        if self.lba < 0 { return (to_bcd(d.tracks()[0].number), 0, (-self.lba - 1) as u32); }
+        let lba = self.lba as u32;
+        let (n, start) = d.tracks().iter().rev().find(|t| t.start <= lba).map(|t| (t.number, t.start)).unwrap_or((1, 0));
+        (to_bcd(n), 1, lba - start)
+    }
+
+    /// Is the laser in an audio track?
+    fn position_is_audio(&self) -> bool {
+        let Some(d) = self.disc.as_ref() else { return false };
+        if self.lba < 0 || self.lba >= d.length() as i32 { return d.tracks()[0].audio; }
+        d.tracks().iter().rev().find(|t| t.start <= self.lba as u32).map(|t| t.audio).unwrap_or(false)
+    }
+
+    /// Read the raw sector at `lba`. The gap before the first track and the lead-out after the
+    /// last one aren't in disc images, but on a real disc they are blank data sectors with their
+    /// own address in the header (the real-hardware log of cdrom/getloc reads "[00:00:29] mode
+    /// 2" in the gap and "[73:59:74] mode 2" in the lead-out), so those are made up here.
+    /// Before 00:00:00 or too far into the lead-out there's nothing to find.
+    fn sector_at(&mut self, lba: i32, raw: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
+        let Some(d) = self.disc.as_mut() else { return Err(std::io::Error::other("no disc")) };
+        let len = d.length() as i32;
+        if (0..len).contains(&lba) { return d.read_raw(lba as u32, raw); }
+        if lba < -150 || lba >= len + LEADOUT_READABLE { return Err(std::io::Error::other("off the disc")); }
+        raw.fill(0);
+        raw[1..11].fill(0xff); // sync bytes
+        let (m, s, f) = lba_to_msf(lba);
+        raw[12..16].copy_from_slice(&[to_bcd(m), to_bcd(s), to_bcd(f), 2]);
+        Ok(())
     }
 
     // ================= time =================
@@ -572,7 +649,11 @@ impl CdRom {
                 self.close_lid(d);
             }
         }
-        if self.toc_timer > 0 { self.toc_timer -= c; }
+        if self.toc_timer > 0 {
+            self.toc_timer -= c;
+            // spun up and read the new disc's table of contents
+            if self.toc_timer <= 0 && self.disc.is_some() && !self.lid_open { self.stat |= STAT_MOTOR; }
+        }
         // 1) the command being acknowledged
         if self.command.is_some() {
             self.command_timer -= c;
@@ -622,10 +703,29 @@ impl CdRom {
         match self.drive {
             Drive::Idle => {}
             Drive::Seeking { then } => {
+                // a spot that isn't on the disc: the seek fails and the motor stops
+                // (psx-spx: "error (stat+4,04h), and stop the drive motor")
+                let len = self.disc.as_ref().map(|d| d.length() as i32).unwrap_or(0);
+                if self.lba < -150 || self.lba >= len + LEADOUT_READABLE {
+                    self.drive = Drive::Idle;
+                    self.stat = (self.stat & !STAT_MOTOR) | STAT_SEEK_ERROR;
+                    self.ready.push_back(Answer { int: 5, bytes: vec![self.stat_byte(), 0x04] });
+                    return;
+                }
                 match then {
                     AfterSeek::Read => { self.drive = Drive::Reading; self.drive_timer += self.sector_time(); }
                     AfterSeek::Play => { self.drive = Drive::Playing; self.drive_timer += self.sector_time(); }
-                    AfterSeek::Stay => { self.drive = Drive::Idle; self.ready.push_back(Answer { int: 2, bytes: vec![self.stat_byte()] }); }
+                    AfterSeek::Stay => {
+                        // on a data track the drive reads the header of the sector it landed on
+                        let mut raw = [0u8; RAW_SECTOR];
+                        let data = !self.position_is_audio();
+                        if data && self.sector_at(self.lba, &mut raw).is_ok() {
+                            self.last_header.copy_from_slice(&raw[12..20]);
+                            self.header_valid = true;
+                        }
+                        self.drive = Drive::Idle;
+                        self.ready.push_back(Answer { int: 2, bytes: vec![self.stat_byte()] });
+                    }
                 }
             }
             Drive::Reading => { self.drive_timer += self.sector_time(); self.read_sector(); }
@@ -636,10 +736,10 @@ impl CdRom {
     fn read_sector(&mut self) {
         let mut raw = Box::new([0u8; RAW_SECTOR]);
         let lba = self.lba;
-        let Some(d) = self.disc.as_mut() else { return };
+        if self.disc.is_none() { return; }
         // (a real CD drive may make us wait here for the sector: the game must see exactly the
         // same timing every time, so we wait rather than let the PC drive's speed leak in)
-        let got = if lba >= d.length() { Err(std::io::Error::other("end of disc")) } else { d.read_raw(lba, &mut raw) };
+        let got = self.sector_at(lba, &mut raw);
         self.lba += 1;
         if got.is_err() {
             // reading off the end of the disc or a bad spot
@@ -650,6 +750,7 @@ impl CdRom {
         }
         // data sector header: mm ss ff mode, then subheader: file channel submode coding
         self.last_header.copy_from_slice(&raw[12..20]);
+        self.header_valid = true;
         let mode2 = raw[15] == 2;
         let (file, channel, submode, coding) = (raw[16], raw[17], raw[18], raw[19]);
         let realtime_audio = mode2 && submode & 0x44 == 0x44; // "real-time" + "audio" bits
@@ -665,7 +766,9 @@ impl CdRom {
     }
 
     fn play_sector(&mut self) {
-        let lba = self.lba;
+        // (the gap before the first track is silent)
+        if self.lba < 0 { self.lba += 1; return; }
+        let lba = self.lba as u32;
         let Some(d) = self.disc.as_mut() else { return };
         let (track, start) = d.tracks().iter().rev().find(|t| t.start <= lba).map(|t| (t.number, t.start)).unwrap_or((1, 0));
         let next_track = d.tracks().iter().find(|t| t.start > lba).map(|t| t.start).unwrap_or(d.length());
@@ -691,7 +794,7 @@ impl CdRom {
         if self.mode & MODE_REPORT != 0 {
             self.report_count += 1;
             if self.report_count % 10 == 0 {
-                let abs = lba_to_msf(lba);
+                let abs = lba_to_msf(lba as i32);
                 let rel = lba_to_msf_raw(lba.saturating_sub(start));
                 let a = Answer { int: 1, bytes: vec![self.stat_byte(), to_bcd(track), 1, to_bcd(abs.0), to_bcd(abs.1), to_bcd(abs.2), to_bcd(rel.0), to_bcd(rel.1)] };
                 if self.ready.len() < 4 { self.ready.push_back(a); }
@@ -822,8 +925,8 @@ impl XaDecoder {
 // ================= little helpers =================
 
 /// the disc's sector numbers start 2 seconds (150 sectors) in
-fn msf_to_lba(m: u8, s: u8, f: u8) -> u32 { ((m as u32 * 60 + s as u32) * 75 + f as u32).saturating_sub(150) }
-fn lba_to_msf(lba: u32) -> (u8, u8, u8) { lba_to_msf_raw(lba + 150) }
+fn msf_to_lba(m: u8, s: u8, f: u8) -> i32 { (m as i32 * 60 + s as i32) * 75 + f as i32 - 150 }
+fn lba_to_msf(lba: i32) -> (u8, u8, u8) { lba_to_msf_raw((lba + 150).max(0) as u32) }
 fn lba_to_msf_raw(x: u32) -> (u8, u8, u8) { ((x / 75 / 60) as u8, (x / 75 % 60) as u8, (x % 75) as u8) }
 fn bcd(v: u8) -> u8 { (v >> 4) * 10 + (v & 0xf) }
 fn to_bcd(v: u8) -> u8 { ((v / 10) << 4) | (v % 10) }
@@ -832,7 +935,7 @@ fn to_bcd(v: u8) -> u8 { ((v / 10) << 4) | (v % 10) }
 // ---------------- save states (see state.rs: every field is listed, saved or skipped) ----------------
 crate::snap!(CdRom { index, params, response, response_pos, irq_enable, irq_flags, data, data_pos, busy,
     command, command_timer, second, ready, stat, mode, drive, drive_timer, setloc, setloc_pending, lba, sectors,
-    current, last_header, filter_file, filter_channel, muted, region, volume, volume_next, audio, xa,
+    current, last_header, header_valid, filter_file, filter_channel, muted, region, volume, volume_next, audio, xa,
     report_count, lid_open, spin_down, toc_timer }
     // the disc itself isn't saved: it's the game you load the state into
     skip { disc, swap });
@@ -975,11 +1078,13 @@ mod tests {
         assert_eq!(send(&mut cd, 0x06, 20)[0].0, 5, "can't read with the lid open");
         // close with a disc: the shell bit is still reported once, then cleared
         cd.close_lid(Some(Box::new(Blank)));
-        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_SHELL_OPEN | STAT_MOTOR])]);
-        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_MOTOR])]);
+        // (the motor shows as on only once the disc has spun up)
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_SHELL_OPEN])]);
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![0])]);
         // while the TOC is being read: "not ready"; a second later it reads again
-        assert_eq!(send(&mut cd, 0x1a, 20), vec![(5, vec![STAT_MOTOR | STAT_ERROR, 0x80])]);
+        assert_eq!(send(&mut cd, 0x1a, 20), vec![(5, vec![STAT_ERROR, 0x80])]);
         wait(&mut cd, 1000);
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_MOTOR])]);
         let id = send(&mut cd, 0x1a, 50);
         assert_eq!(id[1].0, 2, "GetID works again: {id:?}");
     }

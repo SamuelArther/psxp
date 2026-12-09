@@ -760,6 +760,29 @@ mod tests {
     fn answers(r: &[(u8, bool)]) -> Vec<u8> { r.iter().map(|x| x.0).collect() }
     fn acks(r: &[(u8, bool)]) -> Vec<bool> { r.iter().map(|x| x.1).collect() }
 
+    /// Spyro regression (see ACK_LOW_TIME): Sony's BIOS can be ~80 cycles late with its
+    /// "got it" when another interrupt already has it busy. That must still clear the
+    /// interrupt flag, so the next byte's /ACK interrupts again. (With a 100-cycle /ACK pulse
+    /// the flag stayed stuck, and Spyro's memory card reads timed out.)
+    #[test]
+    fn got_it_80_cycles_after_ack_still_counts() {
+        let mut s = sio_with_card();
+        s.write(0xa, 0x40, 2);
+        s.write(0x8, 0x000d, 2);
+        s.write(0xe, 0x0088, 2);
+        s.write(0xa, 0x1003, 2); // port 1, TX on, select, /ACK interrupt on
+        for (n, &b) in [0x81u8, 0x52, 0x00].iter().enumerate() {
+            s.write(0x0, b as u32, 1);
+            // run until /ACK goes low and interrupts, one cycle at a time
+            let mut t = 0;
+            while !s.tick(1) { t += 1; assert!(t < 60_000, "byte {n} ({b:02x}) never got its /ACK interrupt"); }
+            s.read(0, 1);
+            for _ in 0..80 { s.tick(1); } // the BIOS is busy with another interrupt
+            s.write(0xa, 0x1013, 2); // "got it"
+            assert!(s.stat() & (1 << 9) == 0, "byte {n}: the interrupt flag didn't clear");
+        }
+    }
+
     fn sio_with_card() -> Sio0 {
         let mut s = Sio0::new();
         s.log = false;
