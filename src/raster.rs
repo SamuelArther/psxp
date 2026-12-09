@@ -24,6 +24,11 @@ pub struct DrawState {
     pub mask_set: bool,
     pub mask_check: bool,
     pub dither: bool,
+    /// In 480-line (interlaced) mode the TV only shows every other VRAM line at a time.
+    /// Unless the game allows "drawing to the display area" (GP0(E1h) bit 10), the GPU
+    /// leaves the lines that are on screen right now alone: this is 0 or 1 for "skip the
+    /// even / odd lines", and 2 when every line may be drawn.
+    pub skip_lines: u8,
 }
 
 // the PS1's 4x4 dither pattern, added to 8-bit colors before they're cut down to 5 bits
@@ -149,6 +154,7 @@ impl Raster {
     /// Final step for one pixel: shading, dither, semi-transparency, mask, write.
     #[inline(always)]
     fn plot(&mut self, st: &DrawState, x: i32, y: i32, rgb: (i32, i32, i32), texel: Option<u16>, semi: bool, raw: bool, dither: bool) {
+        if (y & 1) as u8 == st.skip_lines { return; }
         let i = (y as usize & 511) * VRAM_W + (x as usize & 1023);
         self.work += PIXEL_COST;
         if st.mask_check { self.work += BLEND_COST; }
@@ -340,7 +346,7 @@ mod tests {
     use super::*;
 
     fn st() -> DrawState {
-        DrawState { texpage: 0, tex_window: 0, clip: (0, 0, 1023, 511), mask_set: false, mask_check: false, dither: false }
+        DrawState { texpage: 0, tex_window: 0, clip: (0, 0, 1023, 511), mask_set: false, mask_check: false, dither: false, skip_lines: 2 }
     }
     fn v(x: i32, y: i32) -> Vertex { Vertex { x, y, ..Default::default() } }
 

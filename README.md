@@ -69,7 +69,7 @@ Everything is checked by tests that compare against a real console:
 
 | Suite | What it checks | Result |
 | --- | --- | --- |
-| `cargo test --release` | 82 unit tests: every chip, save states (replay pixel-for-pixel, old states keep loading), XA audio, memory cards, ... | 82 / 82 |
+| `cargo test --release` | 83 unit tests: every chip, save states (replay pixel-for-pixel, old states keep loading), XA audio, memory cards, ... | 83 / 83 |
 | `python tests/ps1tests.py` | 35 programs from the [ps1-tests](https://github.com/JaCzekanski/ps1-tests) collection (CPU, DMA, GPU drawing and timing, GTE, SPU, timers, MDEC video, CD-ROM timing, laser position and disc swap), compared with captures from a real PlayStation | 35 / 35 with Sony's BIOS, 35 / 35 with ours |
 | `python tests/extra.py` | Peter Lemon's 31 CPU and GTE instruction tests (each draws PASS/FAIL against values from a real PS1) | 31 / 31 with Sony's BIOS, 31 / 31 with ours |
 | `python tests/extra.py --amidog` | amidog's psxtest_cpu and psxtest_cpx: every CPU instruction, exceptions, interrupts, branch delay slots, bus errors, hardware breakpoints | 2 / 2 with Sony's BIOS, 2 / 2 with ours |
@@ -91,12 +91,20 @@ console with a modified motherboard (a wire moved from the GPU to the CPU), and 
 programs that have no real-console capture to compare with (`gpu/benchmark` and the
 interactive SPU/pad tools).
 
-BIOS menu: `python tests/shell.py` boots Sony's BIOS with no disc and checks that the menu's
+BIOS screens: `python tests/shell.py` boots Sony's BIOS with no disc and checks that the Sony
+logo is solid (no flicker, no stripes) on every frame while it zooms in, and that the menu's
 text ("MEMORY CARD", "CD PLAYER", "MAIN MENU") is on screen on every frame for 200 frames.
+Both run in 480-line interlaced mode, where the console draws into the half of the lines that
+isn't on screen at that moment.
 
 Games: `python tests/spyro.py` boots Spyro the Dragon from the real disc headless (no window),
 goes to its "load game" screen and checks that every memory card read finishes, with Sony's
 BIOS and with ours (it only reads the real drive between 10:00 and 23:00: drives are loud).
+`python tests/gta1.py` boots Grand Theft Auto from its disc image with both BIOSes and checks
+that the intro movies play (a moving picture on every frame checked, not a black screen).
+`python tests/chd.py` unpacks every hunk of the same game's CHD file and checks it against the
+SHA-1 fingerprints chdman stored in it (and, if you have it, against chdman's own extract,
+sector by sector). Both skip if the game isn't there; game files are never part of the repo.
 
 ## What has to be built
 

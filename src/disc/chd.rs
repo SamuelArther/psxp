@@ -20,7 +20,7 @@
 //! A "child" CHD can store only the hunks that differ from a "parent" CHD; for the rest
 //! it points into the parent. We look for the parent next to the child.
 
-use super::{flac, inflate, lzma, sector, zstd, Disc, Track, RAW_SECTOR};
+use super::{flac, inflate, lzma, sector, sha1, zstd, Disc, Track, RAW_SECTOR};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -86,6 +86,8 @@ pub struct ChdFile {
     meta_offset: u64,
     map: Vec<Entry>,
     sha1: [u8; 20],
+    /// fingerprint of just the unpacked data (v4/v5 have it; zero if not)
+    raw_sha1: [u8; 20],
     parent_sha1: [u8; 20],
     parent: Option<Box<ChdFile>>,
     /// the last few unpacked hunks, newest first
@@ -106,7 +108,7 @@ impl ChdFile {
         if n < hlen.min(124) { return Err("CHD header is cut short".into()); }
         let mut c = ChdFile {
             file, version, hunk_bytes: 0, unit_bytes: 0, logical: 0, codecs: [0; 4],
-            meta_offset: 0, map: vec![], sha1: [0; 20], parent_sha1: [0; 20], parent: None, cache: vec![],
+            meta_offset: 0, map: vec![], sha1: [0; 20], raw_sha1: [0; 20], parent_sha1: [0; 20], parent: None, cache: vec![],
         };
         match version {
             5 => {
@@ -116,6 +118,7 @@ impl ChdFile {
                 c.meta_offset = be64(&h, 48);
                 c.hunk_bytes = be32(&h, 56);
                 c.unit_bytes = be32(&h, 60);
+                c.raw_sha1.copy_from_slice(&h[64..84]);
                 c.sha1.copy_from_slice(&h[84..104]);
                 c.parent_sha1.copy_from_slice(&h[104..124]);
                 if c.hunk_bytes == 0 || c.unit_bytes == 0 { return Err("CHD header has a zero hunk size".into()); }
@@ -136,6 +139,7 @@ impl ChdFile {
                     c.hunk_bytes = be32(&h, 44);
                     c.sha1.copy_from_slice(&h[48..68]);
                     c.parent_sha1.copy_from_slice(&h[68..88]);
+                    c.raw_sha1.copy_from_slice(&h[88..108]);
                 }
                 if flags & 1 == 0 { c.parent_sha1 = [0; 20]; }
                 // (v3/v4 have no unit size; CD images are always 2448-byte frames)
@@ -365,17 +369,63 @@ impl ChdFile {
 
     /// All metadata entries: (four-letter tag, data).
     fn metadata(&mut self) -> R<Vec<(u32, Vec<u8>)>> {
+        Ok(self.metadata_flagged()?.into_iter().map(|(t, _, d)| (t, d)).collect())
+    }
+
+    /// All metadata entries: (four-letter tag, flags, data). Flag bit 0 = "part of the
+    /// CHD's fingerprint".
+    fn metadata_flagged(&mut self) -> R<Vec<(u32, u8, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut at = self.meta_offset;
         let mut guard = 0;
         while at != 0 && guard < 10_000 {
             let h = self.read_at(at, 16)?;
             let len = (be32(&h, 4) & 0x00ff_ffff) as usize;
-            out.push((be32(&h, 0), self.read_at(at + 16, len)?));
+            out.push((be32(&h, 0), h[4], self.read_at(at + 16, len)?));
             at = be64(&h, 8);
             guard += 1;
         }
         Ok(out)
+    }
+
+    /// Unpack EVERY hunk (each one checks its own CRC) and check the whole thing against
+    /// the SHA-1 fingerprints in the header. Returns a short report, or what's wrong.
+    /// Only for CHD v4/v5 (v3 has no fingerprint of the raw data).
+    pub fn verify(&mut self) -> R<String> {
+        if self.version < 4 { return Err(format!("CHD v{} has no fingerprint to check against", self.version)); }
+        let hunks = self.map.len() as u32;
+        let hb = self.hunk_bytes as u64;
+        let mut raw = sha1::Sha1::new();
+        for n in 0..hunks {
+            // the last hunk can stick out past the end of the data: that part doesn't count
+            let keep = (self.logical - n as u64 * hb).min(hb) as usize;
+            let d = self.hunk(n)?;
+            raw.update(&d[..keep]);
+        }
+        let raw = raw.finish();
+        if raw != self.raw_sha1 {
+            return Err(format!("data SHA-1 is {}, the header says {}", sha1::hex(&raw), sha1::hex(&self.raw_sha1)));
+        }
+        // The overall fingerprint covers the data AND the metadata (the track list): it's
+        // the SHA-1 of the data's SHA-1, followed by (tag, SHA-1 of the entry) for each
+        // metadata entry flagged as part of it, sorted.
+        let mut entries: Vec<[u8; 24]> = Vec::new();
+        for (tag, flags, data) in self.metadata_flagged()? {
+            if flags & 1 == 0 { continue; }
+            let mut e = [0u8; 24];
+            e[..4].copy_from_slice(&tag.to_be_bytes());
+            e[4..].copy_from_slice(&sha1::sha1(&data));
+            entries.push(e);
+        }
+        entries.sort();
+        let mut all = sha1::Sha1::new();
+        all.update(&raw);
+        for e in &entries { all.update(e); }
+        let all = all.finish();
+        if all != self.sha1 {
+            return Err(format!("overall SHA-1 is {}, the header says {}", sha1::hex(&all), sha1::hex(&self.sha1)));
+        }
+        Ok(format!("all {hunks} hunks unpack right: data SHA-1 {}, overall SHA-1 {} (both match the header)", sha1::hex(&raw), sha1::hex(&all)))
     }
 }
 
@@ -442,7 +492,10 @@ fn cd_codec(codec: u32, src: &[u8], hb: usize) -> R<Vec<u8>> {
         if src[f / 8] & (1 << (f % 8)) != 0 {
             let s: &mut [u8; RAW_SECTOR] = (&mut out[f * FRAME..f * FRAME + RAW_SECTOR]).try_into().unwrap();
             s[..12].copy_from_slice(&sector::SYNC);
-            sector::ecc_generate(s, false);
+            // Mode 2 sectors (all PS1 data) work out their ECC as if the 4 address bytes
+            // were zero (CD-ROM XA); Mode 1 sectors include them
+            let mode2 = s[15] == 2;
+            sector::ecc_generate(s, mode2);
         }
     }
     Ok(out)

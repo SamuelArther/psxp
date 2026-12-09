@@ -58,15 +58,6 @@ pub struct Gpu {
     pub in_vblank: bool,
     pub odd_frame: bool,
     pub frame: u64,
-    /// Counts pictures ready to be shown on screen (the window shows a new one each time
-    /// this goes up). Usually that's at the start of vblank, like `frame`. But in 480-line
-    /// (interlaced) mode it's at the end of each field instead: there the TV shows every
-    /// other line, and the console draws the next picture into the lines that are NOT on
-    /// screen right now, all the way until the field ends. The BIOS menu draws its
-    /// "MEMORY CARD" / "CD PLAYER" text during vblank, after everything else; showing the
-    /// picture at the start of vblank showed it without the text (it only flashed up on the
-    /// few frames where the menu skipped redrawing).
-    pub shown: u64,
     /// Set for one tick when vblank starts (the bus raises interrupt 0 from it).
     pub vblank_irq: bool,
     /// Hblanks since the last check (timer 1 can count them).
@@ -109,7 +100,7 @@ impl Gpu {
             display_x: 0, display_y: 0,
             h_range: (0x200, 0xc00), v_range: (0x10, 0x100),
             display_mode: 0, display_off: true, dma_dir: 0, irq: false, tex_disable_allowed: false,
-            gpu_clock: 0, line: 0, line_clock: 0, dot_frac: 0, in_hblank: false, in_vblank: false, odd_frame: false, frame: 0, shown: 0,
+            gpu_clock: 0, line: 0, line_clock: 0, dot_frac: 0, in_hblank: false, in_vblank: false, odd_frame: false, frame: 0,
             vblank_irq: false, hblanks: 0, busy: 0,
         };
         g.reset();
@@ -135,7 +126,8 @@ impl Gpu {
         let mut s = (self.texpage as u32) & 0x7ff;            // bits 0-10 mirror E1
         s |= (self.mask_set as u32) << 11;
         s |= (self.mask_check as u32) << 12;
-        s |= 1 << 13; // interlace field (always 1 when not interlacing)
+        // bit 13: which field (half of the lines) is on screen; always 1 when not interlacing
+        if self.display_mode & 0x20 == 0 || self.odd_frame { s |= 1 << 13; }
         s |= ((self.texpage as u32 >> 11) & 1) << 15;         // texture disable
         let dm = self.display_mode;
         s |= ((dm >> 6) & 1) << 16;                           // horizontal res 2 (368)
@@ -156,14 +148,25 @@ impl Gpu {
         s |= (self.dma_dir & 3) << 29;
         let req = match self.dma_dir { 1 => 1, 2 => (s >> 28) & 1, 3 => (s >> 27) & 1, _ => 0 };
         s |= req << 25;
-        // bit 31: which line is being sent (toggles each line when not interlaced)
-        if !self.in_vblank && self.line & 1 == 1 { s |= 1 << 31; }
+        // bit 31: is the line being sent to the TV right now an odd line of VRAM?
+        // In 240-line mode it flips every line, and is 0 in vblank. In 480-line mode a whole
+        // field is all odd or all even lines, and psx-spx says the bit "changes per frame":
+        // once per field, so it doesn't drop to 0 in vblank there (that would be two changes
+        // per frame). The BIOS's Sony logo waits for it to change before drawing each
+        // picture; when it dropped in vblank, every other picture was started in vblank and
+        // ended up split across both fields (combed stripes on the screen).
+        if self.interlaced_480() {
+            if self.odd_frame { s |= 1 << 31; }
+        } else if !self.in_vblank && self.line & 1 == 1 {
+            s |= 1 << 31;
+        }
         s
     }
 
     // ---------------- timing ----------------
     /// 480-line mode: "vertical resolution 480" and "interlace" both set (GP1(08h) bits 2, 5).
     fn interlaced_480(&self) -> bool { self.display_mode & 0x24 == 0x24 }
+
     fn pal(&self) -> bool { self.display_mode & (1 << 3) != 0 }
     fn gpu_hz(&self) -> u64 { if self.pal() { GPU_HZ_PAL } else { GPU_HZ_NTSC } }
     fn line_len(&self) -> u32 { if self.pal() { 3406 } else { 3413 } }
@@ -215,14 +218,12 @@ impl Gpu {
                 self.vblank_irq = true;
                 e.vblank_start = true;
                 self.frame += 1;
-                if !self.interlaced_480() { self.shown += 1; }
             }
             if self.line >= self.lines() {
                 self.line = 0;
                 self.in_vblank = false;
                 e.vblank_end = true;
                 self.odd_frame = !self.odd_frame;
-                if self.interlaced_480() { self.shown += 1; }
             }
         }
         (dots, e)
@@ -365,6 +366,11 @@ impl Gpu {
             mask_set: self.mask_set,
             mask_check: self.mask_check,
             dither: self.texpage & (1 << 9) != 0,
+            // 480-line mode with "drawing to the display area" off (E1h bit 10 = 0): the
+            // lines of the field on screen right now can't be drawn on. That's how a game
+            // can draw its next picture into the same VRAM the TV is showing: it goes into
+            // the other field's lines, which the TV shows next.
+            skip_lines: if self.interlaced_480() && self.texpage & (1 << 10) == 0 { self.odd_frame as u8 } else { 2 },
         }
     }
 
@@ -523,7 +529,7 @@ pub fn rgb24_to_15(c: u32) -> u16 {
 crate::snap!(Gpu { raster, mode, cmd, cmd_len, polyline, read_mode, gpuread, texpage, tex_window,
     area_x1, area_y1, area_x2, area_y2, off_x, off_y, mask_set, mask_check, rect_flip_x, rect_flip_y,
     display_x, display_y, h_range, v_range, display_mode, display_off, dma_dir, irq, tex_disable_allowed,
-    gpu_clock, line, line_clock, dot_frac, in_hblank, in_vblank, odd_frame, frame, shown, vblank_irq, hblanks, busy });
+    gpu_clock, line, line_clock, dot_frac, in_hblank, in_vblank, odd_frame, frame, vblank_irq, hblanks, busy });
 
 impl crate::state::Snap for Mode {
     fn save(&self, out: &mut Vec<u8>) {

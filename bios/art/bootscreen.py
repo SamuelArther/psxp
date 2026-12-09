@@ -6,7 +6,7 @@ by the emulated PS1 itself at real PS1 quality (640x480, Gouraud polygons, 15-bi
 
 The design (by Samuel): "PSXP" on top, a CPU chip tilted 45 degrees like a diamond in the
 middle (shaded red->orange->yellow, gold pins on all 4 sides, a pin-1 dot), and
-"(c) SAMUEL ARTHER 2026" underneath, text in dark navy, on a light grey background.
+"© fROM0, Samuel Arther 2026" underneath, text in dark navy, on a light grey background.
 Font: Zilla Slab Bold (SIL Open Font License, see OFL.txt), stretched wide.
 
 Usage: python bootscreen.py out.exe            (the prototype, as a test PS-EXE)
@@ -156,7 +156,7 @@ def assets():
     # every piece of text, stacked into one texture (white letters, 0 = see-through)
     pieces = {
         'title': text_bitmap('PSXP', 54, 1.5),
-        'credit': text_bitmap('© SAMUEL ARTHER 2026', 21, 1.0),
+        'credit': text_bitmap('© fROM0, Samuel Arther 2026', 19, 1.0),
         'mark1': text_bitmap('PSXP', 30, 1.3),
         'mark2': text_bitmap('R3000A · 33.8688MHz', 15, 1.0),
         'mark3': text_bitmap('PSX-CPU-01  2026', 15, 1.0),

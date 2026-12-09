@@ -35,7 +35,7 @@ pub extern "C" fn kmain() -> ! {
 
     // ---- the boot log (on the TTY) ----
     kprintf!("PSXperience (PSXP) Native Kernel Ver.1.0\n");
-    kprintf!("Copyright (c) 2026 Samuel Arther\n");
+    kprintf!("(c) fROM0, Samuel Arther 2026\n");
     kprintf!("KERNEL SETUP!\n\n");
 
     let prid = unsafe { crate::asm::get_prid() };
@@ -70,7 +70,7 @@ pub extern "C" fn kmain() -> ! {
     }
 
     kprintf!("\nPSXP BOOTSTRAP LOADER Ver 1.0\n");
-    kprintf!("Copyright (c) 2026 Samuel Arther\n");
+    kprintf!("(c) fROM0, Samuel Arther 2026\n");
     if disc { boot_disc(); }
     kprintf!("Disc Vol : (no disc)\n");
     go_to_shell()

@@ -340,6 +340,11 @@ impl Bus {
             }
             // expansion region 2: nothing answers, so the data wires float high
             0x1f80_2000..=0x1f80_2fff => return all,
+            // a byte or halfword read from the middle of a DMA register gets those bytes of it
+            // (GTA 1 reads DICR's enable bits with a byte load from 1F8010F6h)
+            0x1f80_1080..=0x1f80_10ff if p & 3 != 0 => {
+                return (self.io_read(p & !3, 4) >> (8 * (p & 3))) & all;
+            }
             _ => {}
         }
         match p {
@@ -386,6 +391,15 @@ impl Bus {
             // 32-bit chips (memory control, DMA, interrupts, timers, GPU, MDEC): a byte or
             // halfword store to the start of a register writes all 32 bits
             0x1f80_1000..=0x1f80_103f | 0x1f80_1060..=0x1f80_112f | 0x1f80_1810..=0x1f80_1827 if p & 3 == 0 => (v, 4),
+            // the DMA registers take all 32 wires even from a byte or halfword store that
+            // isn't at the start of a register: the CPU's register lands shifted to where
+            // the address points (psx-spx, "Unpredictable Things": DPCR/DICR are "w32,
+            // left-shifted if the address isn't word-aligned"). GTA 1's movie player turns
+            // the CD-ROM's DMA interrupt on and off with a byte store to 1F8010F6h.
+            0x1f80_1080..=0x1f80_10ff => {
+                let shift = 8 * (p & 3);
+                return self.io_write(p & !3, v << shift, 4);
+            }
             // anywhere else only the bytes being stored count
             _ => (if size == 4 { v } else { v & ((1 << (8 * size)) - 1) }, size),
         };
@@ -579,7 +593,8 @@ impl Bus {
     fn dma_done(&mut self, ch: usize) {
         self.dma_due[ch] = u64::MAX;
         self.dma_chcr[ch] &= !((1 << 24) | (1 << 28));
-        if self.dicr & (1 << (16 + ch)) != 0 {
+        // the "done" flag is only set if both this channel's enable and the master enable are on
+        if self.dicr & (1 << (16 + ch)) != 0 && self.dicr & (1 << 23) != 0 {
             self.dicr |= 1 << (24 + ch);
             self.update_dicr_master();
         }
@@ -596,11 +611,17 @@ impl Bus {
         }
     }
 
+    /// Bit 31, the "some DMA is done" flag: on when bit 15 is set, or when the master enable
+    /// (bit 23) is on and ANY channel's done flag is set. The per-channel enables don't count
+    /// here, only when a flag gets set (psx-spx, DICR). That matters: GTA 1 turns the master
+    /// enable off and on again with old "done" flags still set; the interrupt that comes then
+    /// lets its DMA handler clear them before it starts its movie. (When we also asked for the
+    /// channel's enable, the old CD flag hung around until the movie code switched the CD
+    /// channel on, and then looked like the first movie frame had arrived: black screen.)
     fn update_dicr_master(&mut self) {
         let was = self.dicr & (1 << 31) != 0;
-        let en = (self.dicr >> 16) & 0x7f;
         let fl = (self.dicr >> 24) & 0x7f;
-        let on = self.dicr & (1 << 15) != 0 || (self.dicr & (1 << 23) != 0 && en & fl != 0);
+        let on = self.dicr & (1 << 15) != 0 || (self.dicr & (1 << 23) != 0 && fl != 0);
         if on { self.dicr |= 1 << 31; } else { self.dicr &= !(1 << 31); }
         if on && !was { self.irq(3); }
     }

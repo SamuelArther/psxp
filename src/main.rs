@@ -125,6 +125,7 @@ fn md5_hex(data: &[u8]) -> String {
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--disc") && args.get(3).map(|s| s.as_str()) == Some("--verify") { return chd_verify(&args[2]); }
     if args.get(1).map(|s| s.as_str()) == Some("--disc") { return disc_info(args.get(2).map(|s| s.as_str()).unwrap_or("D:"), args.get(3).filter(|a| *a == "--compare").and(args.get(4)).map(|s| s.as_str())); }
     if args.get(1).map(|s| s.as_str()) == Some("play") { return frontend::play(&args[2..]); }
     // just "psxp" (nothing else): open the window and boot, like turning a PS1 on
@@ -309,6 +310,15 @@ fn dump_vram(bus: &Bus, path: &str) {
     write!(f, "P6 1024 512 255
 ").unwrap();
     f.write_all(&rgb).unwrap();
+}
+
+/// psxp --disc X.chd --verify  -> unpack every hunk of a CHD and check its SHA-1 fingerprints
+fn chd_verify(path: &str) {
+    let r = disc::chd::ChdFile::open(std::path::Path::new(path)).and_then(|mut c| c.verify());
+    match r {
+        Ok(msg) => println!("OK  {msg}"),
+        Err(e) => { println!("BAD  {e}"); std::process::exit(1); }
+    }
 }
 
 /// psxp --disc D: (or a disc image)  -> what's on the disc: format, tracks, name, SYSTEM.CNF

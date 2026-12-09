@@ -20,6 +20,8 @@ pub mod inflate;
 pub mod lzma;
 pub mod flac;
 pub mod zstd;
+// checking we unpacked a CHD exactly right
+pub mod sha1;
 // the disc image formats
 pub mod chd;
 pub mod iso;
