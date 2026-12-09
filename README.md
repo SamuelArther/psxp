@@ -1,20 +1,20 @@
 # PSXP
 
 **PSXPerience**: a from-scratch PlayStation emulator by Samuel. Part of the same family as
-[HVC](https://github.com/SamuelArther/HVC), the NES emulator.
+[Sprite0](https://github.com/SamuelArther/Sprite0), the NES emulator.
 
 > Status: just getting started. Nothing runs yet.
 
 ## The goal
 
-The same rules as HVC: our own code, accuracy proven by testing, and stable enough to trust.
+The same rules as Sprite0: our own code, accuracy proven by testing, and stable enough to trust.
 
 ## Planned features
 
 - **Play real discs, live.** Put a PS1 disc in a CD/DVD drive and PSXP reads it straight off the disc,
   sector by sector, the way the console does.
 - **Disc images too:** `.bin/.cue`, `.chd` and more.
-- **Same simple command style as HVC:** pick a game from your terminal and it opens in its own window.
+- **Same simple command style as Sprite0:** pick a game from your terminal and it opens in its own window.
 - **Memory cards and save states.**
 - Xbox controllers, fullscreen, and a picture that looks like it did on a TV.
 
