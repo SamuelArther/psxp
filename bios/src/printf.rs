@@ -49,33 +49,29 @@ pub fn format(fmt: u32, mut args: u32, out: &mut dyn Sink) -> u32 {
         p += 1;
         if c == 0 { break; }
         if c != b'%' { emit(c, out); continue; }
-        // %[flags][width][.precision][length]type
+        // %[flags][width][.precision][length]type - flags are also accepted after the
+        // width (some programs write "%2-d"), like the PS1's own printf does
         let (mut left, mut zero, mut plus, mut space, mut alt) = (false, false, false, false, false);
+        let mut width = 0u32;
+        let mut prec: Option<u32> = None;
         loop {
             match byte(p) {
                 b'-' => left = true,
-                b'0' => zero = true,
                 b'+' => plus = true,
                 b' ' => space = true,
                 b'#' => alt = true,
+                b'0' if width == 0 && prec.is_none() => zero = true,
+                d @ b'0'..=b'9' => match prec.as_mut() {
+                    Some(pr) => *pr = *pr * 10 + (d - b'0') as u32,
+                    None => width = width * 10 + (d - b'0') as u32,
+                },
+                b'.' => prec = Some(0),
+                b'*' => { let v = next_arg(); match prec.as_mut() { Some(pr) => *pr = v, None => width = v } }
+                b'l' | b'h' | b'L' => {}
                 _ => break,
             }
             p += 1;
         }
-        let mut width = 0u32;
-        if byte(p) == b'*' { width = next_arg(); p += 1; } else {
-            while byte(p).is_ascii_digit() { width = width * 10 + (byte(p) - b'0') as u32; p += 1; }
-        }
-        let mut prec: Option<u32> = None;
-        if byte(p) == b'.' {
-            p += 1;
-            let mut v = 0u32;
-            if byte(p) == b'*' { v = next_arg(); p += 1; } else {
-                while byte(p).is_ascii_digit() { v = v * 10 + (byte(p) - b'0') as u32; p += 1; }
-            }
-            prec = Some(v);
-        }
-        while matches!(byte(p), b'l' | b'h' | b'L') { p += 1; }
         let conv = byte(p);
         if conv == 0 { break; }
         p += 1;

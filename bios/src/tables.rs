@@ -79,7 +79,7 @@ pub fn install() {
     a(0x3a, f!(libc::exit)); a(0x3b, f!(libc::getchar)); a(0x3c, f!(libc::putchar)); a(0x3d, f!(libc::gets));
     a(0x3e, f!(libc::puts)); a(0x3f, f!(asm::printf_entry));
     // ---- A0: programs, cache, GPU ----
-    a(0x40, f!(system_error)); a(0x41, f!(exec::load_exe_header)); a(0x42, f!(exec::load_exe_file));
+    a(0x40, f!(kernel::unresolved_exception)); a(0x41, f!(exec::load_exe_header)); a(0x42, f!(exec::load_exe_file));
     a(0x43, f!(exec::do_execute)); a(0x44, f!(libc::flush_cache_entry)); a(0x45, f!(ret0));
     a(0x46, f!(gpu::gpu_dw)); a(0x47, f!(gpu::gpu_send_dma)); a(0x48, f!(gpu::send_gp1)); a(0x49, f!(gpu::gpu_cw));
     a(0x4a, f!(gpu::gpu_cwp)); a(0x4b, f!(gpu::send_gpu_linked_list)); a(0x4c, f!(gpu::gpu_abort_dma));

@@ -16,7 +16,12 @@ global_asm!(
     .section .reset, "ax"
     .globl _reset
 _reset:
-    # (the real start-up code is after the ROM's ID card below)
+    # First set the BIOS ROM's own speed/size (memory control 0x1F801010 = 0x0013243F),
+    # then jump to the rest of the start-up code after the ROM's ID card below.
+    lui   $t0, 0x0013
+    ori   $t0, $t0, 0x243f
+    lui   $t1, 0x1f80
+    sw    $t0, 0x1010($t1)
     la    $t0, reset_main
     jr    $t0
     nop

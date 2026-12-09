@@ -52,11 +52,13 @@ pub fn xfer(b: u8) -> (u8, bool) {
 pub fn read_pad(port: u32, buf: u32, size: u32) {
     if buf == 0 || size < 2 { return; }
     let out = |i: u32, v: u8| if i < size { w8(buf + i, v) };
+    // nothing plugged in: status FF and no buttons pressed (all bits 1)
+    let none = || { for i in 0..size { w8(buf + i, 0xff); } };
     select(port);
     let (_, ack) = xfer(0x01);
-    if !ack { deselect(); out(0, 0xff); return; }
+    if !ack { deselect(); none(); return; }
     let (id, ack) = xfer(0x42);
-    if !ack { deselect(); out(0, 0xff); return; }
+    if !ack { deselect(); none(); return; }
     let (_, mut ack) = xfer(0x00);
     let halfwords = if id & 0x0f == 0 { 16 } else { (id & 0x0f) as u32 };
     let mut i = 0;

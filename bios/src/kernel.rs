@@ -192,9 +192,10 @@ pub extern "C" fn install_exception_handlers() { install_doors(); }
 pub extern "C" fn exc_main(t: *mut Tcb) -> ! {
     let tcb = unsafe { &mut *t };
     match (tcb.cause >> 2) & 0x1f {
-        0 => interrupt(tcb),
         8 => syscall(tcb),
-        code => crash(tcb, code),
+        // interrupts, and errors too: the handlers in the chains get a look at every
+        // exception (a program can catch its own errors that way)
+        code => interrupt(tcb, code),
     }
 }
 
@@ -219,9 +220,9 @@ fn syscall(tcb: &mut Tcb) -> ! {
     unsafe { asm::return_from_exception() }
 }
 
-fn interrupt(tcb: &mut Tcb) -> ! {
+fn interrupt(tcb: &mut Tcb, code: u32) -> ! {
     // If a GTE command was interrupted, the GTE has already done it: don't run it twice.
-    if tcb.cause & 0x8000_0000 == 0 {
+    if code == 0 && tcb.cause & 0x8000_0000 == 0 {
         let ins = unsafe { (tcb.epc as *const u32).read_volatile() };
         if ins >> 25 == 0x25 { tcb.epc = tcb.epc.wrapping_add(4); }
     }
@@ -238,11 +239,26 @@ fn interrupt(tcb: &mut Tcb) -> ! {
             guard += 1;
         }
     }
+    // An error (not an interrupt) that nobody dealt with goes to A(40h),
+    // SystemErrorUnresolvedException. It's called through the A0 table, so a program
+    // can put its own handler there (it fixes things up in the TCB and returns).
+    if code != 0 {
+        let f = unsafe { ((crate::tables::A0_TABLE + 0x40 * 4) as *const u32).read_volatile() };
+        call0(f);
+        unsafe { asm::return_from_exception() }
+    }
+    // a library that took over interrupts (SetCustomExitFromException) goes next
     let exit = k().custom_exit;
     if exit != 0 {
         unsafe { asm::restore_state(exit as *const u32, 1) }
     }
     unsafe { asm::return_from_exception() }
+}
+
+/// A(40h) SystemErrorUnresolvedException, the standard one: stop and say what happened.
+pub extern "C" fn unresolved_exception() -> u32 {
+    let tcb = unsafe { &mut *(PCB[0] as *mut Tcb) };
+    crash(tcb, (tcb.cause >> 2) & 0x1f)
 }
 
 fn crash(tcb: &mut Tcb, code: u32) -> ! {

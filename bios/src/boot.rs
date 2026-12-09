@@ -1,14 +1,22 @@
 //! Power-on: set up the hardware and the kernel, print the boot log, show the PSXP
-//! screen, then load the game from the disc (or wait for one).
+//! boot screens, then load the game from the disc (or wait for one).
 
 use crate::hw::*;
-use crate::{cdrom, exec, fs, gpu, kernel, kprintf, sio, tables, timers};
+use crate::{bootscreen, cdrom, exec, fs, gpu, kernel, kprintf, sio, tables, timers};
 
 unsafe extern "C" { fn _reset(); }
+
+/// The emulator's "skip the boot screen" note (in RAM the kernel doesn't use yet).
+const FAST_BOOT: u32 = 0x8000_fff0;
 
 /// Where Rust starts (asm.rs jumps here after copying the kernel into RAM).
 #[unsafe(no_mangle)]
 pub extern "C" fn kmain() -> ! {
+    // PSXP (the emulator) leaves "FAST" here when it's about to drop a test program in:
+    // then there's no boot screen to wait through.
+    let fast = r32(FAST_BOOT) == 0x5453_4146;
+    w32(FAST_BOOT, 0);
+
     // ---- quiet hardware: no interrupts, no DMA, timers stopped ----
     w32(I_MASK, 0);
     w32(I_STAT, 0);
@@ -43,9 +51,6 @@ pub extern "C" fn kmain() -> ! {
     kprintf!("Vectors  : 0x%08X (Reset), 0x%08X (Syscall/Exception)\n", _reset as usize as u32, 0x8000_0080u32);
     print_config(true);
 
-    // the boot screen fades in while the CD drive gets ready
-    gpu::draw_boot_screen(0, b"");
-    gpu::picture_on();
     let cd_ok = cdrom::init();
     let disc = cd_ok && cdrom::check_disc();
     let d = cdrom::drive();
@@ -57,12 +62,12 @@ pub extern "C" fn kmain() -> ! {
     }
     kprintf!("GPU/SPU  : %s\n", if gpu_ok && spu_ok { b"Reset OK\0".as_ptr() } else if gpu_ok { b"GPU OK, SPU not answering\0".as_ptr() } else { b"GPU not answering\0".as_ptr() });
 
-    let status: &[u8] = if disc { b"Loading..." } else { b"Insert a PlayStation disc" };
-    for f in 0..=32u32 {
-        gpu::draw_boot_screen(f * 8, status);
-        wait_vblank_polled();
+    // the boot screen (and screen 2 when there's a game in)
+    if !fast {
+        bootscreen::screen1();
+        if disc && is_game_disc() { bootscreen::screen2(); }
+        bootscreen::quiet();
     }
-    for _ in 0..60 { wait_vblank_polled(); }
 
     kprintf!("\nPSXP BOOTSTRAP LOADER Ver 1.0\n");
     kprintf!("Copyright (c) 2026 Samuel Arther\n");
@@ -143,23 +148,27 @@ fn go_to_shell() -> ! {
     w32(I_STAT, 0);
     unsafe {
         crate::asm::set_sr(0); // (programs started from the shell find SR = 0)
-        crate::asm::enter_program(0x8003_0000, 0, 0x801f_ff00, 0)
+        crate::asm::enter_program(0x8003_0000, 0, 0x801f_fde0, 0)
     }
 }
 
 extern "C" fn shell_main() -> ! {
+    // the screen is black after the boot screen's fade-out: look for a disc every 2 seconds
     let mut frame = 0u32;
     loop {
-        let blink = (frame / 30) % 2 == 0;
-        gpu::draw_boot_screen(256, if blink { b"Insert a PlayStation disc" } else { b"" });
         wait_vblank_polled();
         frame += 1;
         if frame % 120 == 0 && cdrom::check_disc() {
-            gpu::draw_boot_screen(256, b"Loading...");
+            if is_game_disc() { bootscreen::screen2(); bootscreen::quiet(); }
             kprintf!("\nPSXP BOOTSTRAP LOADER Ver 1.0\n");
             boot_disc();
         }
     }
+}
+
+/// Is it a PlayStation game disc (one we can start)?
+fn is_game_disc() -> bool {
+    cdrom::find(b"SYSTEM.CNF;1").is_some() || cdrom::find(b"PSX.EXE;1").is_some()
 }
 
 /// How much RAM is there? Write to the end of 2 MB and to where a 2 MB mirror would be.

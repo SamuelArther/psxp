@@ -9,7 +9,8 @@ middle (shaded red->orange->yellow, gold pins on all 4 sides, a pin-1 dot), and
 "(c) SAMUEL ARTHER 2026" underneath, text in dark navy, on a light grey background.
 Font: Zilla Slab Bold (SIL Open Font License, see OFL.txt), stretched wide.
 
-Usage: python bootscreen.py out.exe [preview.png]
+Usage: python bootscreen.py out.exe            (the prototype, as a test PS-EXE)
+       python bootscreen.py --rom out.bin      (the data the PSXP BIOS plays at power-on)
 """
 import math
 import struct
@@ -150,8 +151,8 @@ def letters(bm):
     return runs
 
 
-def build(data_addr, sample, chime_offset):
-    """data_addr: where the stream itself will sit in RAM (the sound data goes right after it)."""
+def assets():
+    """The letter texture and where each piece of text goes on screens 1 and 2."""
     # every piece of text, stacked into one texture (white letters, 0 = see-through)
     pieces = {
         'title': text_bitmap('PSXP', 54, 1.5),
@@ -191,6 +192,12 @@ def build(data_addr, sample, chime_offset):
         placed2.append((a, at['logo'], b - a, logo.height, lx + a, 318, c))
     placed2.append(put('name', 318 + logo.height + 14, (235, 235, 235)))
 
+    return tw, th, words, placed, placed2
+
+
+def build(data_addr, sample, chime_offset):
+    """data_addr: where the stream itself will sit in RAM (the sound data goes right after it)."""
+    tw, th, words, placed, placed2 = assets()
     stream = []
     def gp1(v): stream.extend([0x40000000, v])
     def gp0(ws): stream.extend([len(ws)] + ws)
@@ -316,5 +323,65 @@ def make_exe(path):
     print(f'{path}: {len(body)} bytes, {len(stream)} stream words')
 
 
+# ---------------- the same screens, packed for the PSXP BIOS ROM ----------------
+# The BIOS draws each frame from these packets: every packet is stored at full
+# brightness, with a mask saying which of its words are colours, and the BIOS scales
+# those colours by the fade amount (that's what scene(k) does, so it looks the same).
+
+def colour_mask(op):
+    """which words of a GPU command are colours (bit n = word n)"""
+    if op in (0x38, 0x3A): return 0b1010101       # Gouraud quad
+    if op in (0x30, 0x32): return 0b10101         # Gouraud triangle
+    if op in (0x02, 0x20, 0x22, 0x28, 0x2A, 0x64, 0x66): return 1
+    if op >= 0xE1: return 0
+    raise ValueError(hex(op))
+
+
+def packets(words):
+    """split a scene's GPU words into packets: [count | mask << 8, words...]"""
+    sizes = {0x02: 3, 0x20: 4, 0x30: 6, 0x38: 8, 0x3A: 8, 0x64: 4}
+    out, i = [], 0
+    while i < len(words):
+        op = words[i] >> 24
+        n = 1 if op >= 0xE1 else sizes[op]
+        out += [n | (colour_mask(op) << 8)] + words[i:i + n]
+        i += n
+    return out
+
+
+def export_rom(path):
+    tw, th, _, placed, placed2 = assets()
+    # the letters as 1 bit per pixel (the BIOS turns them back into 15-bit white)
+    tex = bytearray((tw * th + 7) // 8)
+    px = []
+    for w in _:
+        px += [w & 0xffff, w >> 16]
+    for n, p in enumerate(px):
+        if p: tex[n >> 3] |= 1 << (n & 7)
+    s1 = packets(scene(1.0, placed))
+    s2 = packets(scene2(1.0, placed2))
+    first = open(SOUND_ADPCM, 'rb').read()
+    chime = open(CHIME_ADPCM, 'rb').read()
+    sound = first + chime
+    sound += bytes(1) * (-len(sound) % 64)          # whole 64-byte DMA blocks
+    parts = [struct.pack('<%dI' % len(s1), *s1), struct.pack('<%dI' % len(s2), *s2), bytes(tex), sound]
+    hdr_len = 4 + 4 * 12
+    offs, at = [], hdr_len
+    for p_ in parts:
+        offs.append(at)
+        at += len(p_) + (-len(p_) % 4)
+    hdr = b'PSXB' + struct.pack('<12I', tw, th, TEX_X, TEX_Y,
+                                offs[0], len(s1), offs[1], len(s2), offs[2], offs[3], len(sound), len(first))
+    blob = bytearray(hdr)
+    for p_ in parts:
+        blob += p_ + bytes(1) * (-len(p_) % 4)
+    open(path, 'wb').write(blob)
+    print(f'{path}: {len(blob)} bytes (scene 1 {len(s1)} words, scene 2 {len(s2)} words, '
+          f'letters {tw}x{th}, sound {len(sound)} bytes)')
+
+
 if __name__ == '__main__':
-    make_exe(sys.argv[1])
+    if sys.argv[1] == '--rom':
+        export_rom(sys.argv[2])
+    else:
+        make_exe(sys.argv[1])

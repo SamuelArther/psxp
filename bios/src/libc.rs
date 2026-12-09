@@ -344,10 +344,26 @@ pub extern "C" fn puts(s: u32) -> u32 {
     unsafe { crate::asm::tty_putchar(b'\n' as u32) };
     1
 }
-/// A(3Bh)/B(3Ch) std_in_getchar: there's no keyboard on a PS1.
-pub extern "C" fn getchar() -> u32 { 0 }
+/// A(3Bh)/B(3Ch) std_in_getchar: waits for a key on the debug serial port (the DUART in
+/// expansion 2, only on dev kits). A normal PS1 has none, so this waits forever, like the
+/// real thing.
+pub extern "C" fn getchar() -> u32 {
+    loop {
+        if crate::hw::r8(0x1f80_2021) & 1 != 0 { return (crate::hw::r8(0x1f80_2023) & 0x7f) as u32; }
+    }
+}
 /// A(3Dh)/B(3Eh) std_in_gets(dst)
-pub extern "C" fn gets(dst: u32) -> u32 { if dst != 0 { wb(dst, 0); } dst }
+pub extern "C" fn gets(dst: u32) -> u32 {
+    let mut i = 0;
+    loop {
+        let c = getchar() as u8;
+        if c == 13 || c == 10 { break; } // Enter (CR or LF) ends the line
+        if dst != 0 { wb(dst + i, c); }
+        i += 1;
+    }
+    if dst != 0 { wb(dst + i, 0); }
+    dst
+}
 
 /// A(06h)/B(38h) exit(code), A(3Ah) _exit
 pub extern "C" fn exit(code: u32) -> ! {

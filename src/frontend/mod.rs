@@ -456,6 +456,7 @@ impl Machine {
             cards: CardSaver { paths: memcard_paths(), home: memcard_paths(), last_scan: None, last_busy: [None; 2], on_disk: [Vec::new(), Vec::new()] },
         };
         attach_memcards(&mut m.bus, &mut m.cards);
+        if m.exe.is_some() { crate::note_fast_boot(&mut m.bus, &m.bios); }
         if let Some(d) = m.disc.clone() {
             if let Err(e) = insert_disc(&mut m.bus, &d) { eprintln!("[psxp] {e}"); }
         }

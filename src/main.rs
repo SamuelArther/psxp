@@ -25,25 +25,101 @@ fn bios_path() -> PathBuf {
 /// can't be shared, so this is what runs when no real BIOS has been set up.
 pub const BUILTIN_BIOS: &[u8] = include_bytes!("../bios/psxp-bios.bin");
 
-/// Pick the BIOS: "builtin" = PSXP's own, a file path = that BIOS, nothing (or "default")
-/// = the real one at ~/.psxp/bios/scph5501.bin if it's there, otherwise PSXP's own.
+/// MD5 fingerprints of genuine PS1 BIOS dumps (just the fingerprints, no BIOS data).
+const KNOWN_BIOSES: &[(&str, &str)] = &[
+    ("490f666e1afb15b7362b406ed1cea246", "SCPH-5501/7003 (USA)"),
+    ("924e392ed05558ffdb115408c263dccf", "SCPH-1001 (USA)"),
+    ("1e68c231d0896b7eadcad1d7d8e76129", "SCPH-7001 (USA)"),
+    ("8dd7d5296a650fac7319bce665a6a53c", "SCPH-5500 (Japan)"),
+    ("32736f17079d0b2b7024407c39bd3050", "SCPH-5502 (Europe)"),
+    ("239665b1a3dade1b5a52c06338011044", "SCPH-1000 (Japan)"),
+    ("6e3735ff4c7dc899ee98981385f6f3d0", "SCPH-101 (USA)"),
+    ("b9d9a0286c33dc6b7237bb13cd46fdee", "SCPH-7502 (Europe)"),
+];
+
+/// Which genuine BIOS is this, if we know it?
+pub fn identify_bios(rom: &[u8]) -> Option<&'static str> {
+    let h = md5_hex(rom);
+    KNOWN_BIOSES.iter().find(|(m, _)| *m == h).map(|(_, n)| *n)
+}
+
+/// Pick the BIOS. A real (Sony) BIOS is preferred:
+/// - "builtin" = always PSXP's own
+/// - a file path = that BIOS
+/// - nothing (or "default") = the real one at ~/.psxp/bios/scph5501.bin, or any genuine
+///   dump in ~/.psxp/bios/; only if there's none, PSXP's own (with a note saying so).
 /// Returns the ROM and a name for it.
 pub fn load_bios(choice: Option<&str>) -> Result<(Vec<u8>, String), String> {
-    let builtin = || Ok((BUILTIN_BIOS.to_vec(), "PSXP BIOS (built in)".to_string()));
-    let path = match choice {
-        Some("builtin") | Some("psxp") => return builtin(),
-        None | Some("") | Some("default") => {
-            let p = bios_path();
-            if !p.exists() { return builtin(); }
-            p
+    let builtin = || (BUILTIN_BIOS.to_vec(), "PSXP BIOS (built in)".to_string());
+    let read = |path: &std::path::Path| -> Result<Vec<u8>, String> {
+        match std::fs::read(path) {
+            Ok(b) if b.len() == bus::BIOS_SIZE => Ok(b),
+            Ok(_) => Err(format!("{} isn't a PS1 BIOS (it should be exactly 512 KB)", path.display())),
+            Err(e) => Err(format!("couldn't read the BIOS at {}: {e}", path.display())),
         }
-        Some(p) => PathBuf::from(p),
     };
-    match std::fs::read(&path) {
-        Ok(b) if b.len() == bus::BIOS_SIZE => Ok((b, path.display().to_string())),
-        Ok(_) => Err(format!("{} isn't a PS1 BIOS (it should be exactly 512 KB)", path.display())),
-        Err(e) => Err(format!("couldn't read the BIOS at {}: {e}", path.display())),
+    let named = |b: Vec<u8>, path: &std::path::Path| {
+        let what = identify_bios(&b).map(|n| format!(" [{n}]")).unwrap_or_else(|| " [not a known BIOS dump]".into());
+        (b, format!("{}{what}", path.display()))
+    };
+    match choice {
+        Some("builtin") | Some("psxp") => Ok(builtin()),
+        None | Some("") | Some("default") => {
+            let usual = bios_path();
+            if let Ok(b) = read(&usual) { return Ok(named(b, &usual)); }
+            // any genuine dump in the BIOS folder will do
+            if let Some(dir) = usual.parent() {
+                if let Ok(entries) = std::fs::read_dir(dir) {
+                    for e in entries.flatten() {
+                        if let Ok(b) = read(&e.path()) {
+                            if identify_bios(&b).is_some() { return Ok(named(b, &e.path())); }
+                        }
+                    }
+                }
+            }
+            println!("[psxp] no PS1 BIOS found, using the built-in PSXP BIOS (less accurate)");
+            Ok(builtin())
+        }
+        Some(p) => { let path = PathBuf::from(p); read(&path).map(|b| named(b, &path)) }
     }
+}
+
+/// PSXP's own BIOS skips its boot screen when a program is about to be dropped in:
+/// it looks for "FAST" at 0x8000FFF0 when it starts. Real BIOSes are left alone.
+pub fn note_fast_boot(bus: &mut Bus, bios: &[u8]) {
+    if bios == BUILTIN_BIOS { bus.write32(0x8000_fff0, 0x5453_4146); }
+}
+
+/// MD5 (RFC 1321), only used to recognise BIOS dumps.
+fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21];
+    let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32).collect();
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bits.to_le_bytes());
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    for chunk in msg.chunks(64) {
+        let m: Vec<u32> = chunk.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+        let [mut a, mut b, mut c, mut d] = h;
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let t = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(a.wrapping_add(f).wrapping_add(k[i]).wrapping_add(m[g]).rotate_left(S[i]));
+            a = t;
+        }
+        h = [h[0].wrapping_add(a), h[1].wrapping_add(b), h[2].wrapping_add(c), h[3].wrapping_add(d)];
+    }
+    h.iter().flat_map(|v| v.to_le_bytes()).map(|b| format!("{b:02x}")).collect()
 }
 
 fn main() {
@@ -86,7 +162,7 @@ fn main() {
         Ok((b, name)) => { println!("[psxp] BIOS: {name}"); b }
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
     };
-    let mut bus = Bus::new(bios);
+    let mut bus = Bus::new(bios.clone());
     // optional: a PS-EXE to run once the BIOS has booted (test programs, homebrew)
     // optional 3rd argument: a PS-EXE to sideload, OR a disc (drive letter like D:, .cue, .bin)
     let third = args.get(3).filter(|s| !s.is_empty()).cloned();
@@ -100,6 +176,7 @@ fn main() {
         println!("[psxp] disc inserted: {a}");
     }
     let mut exe = third.filter(|_| !is_disc).map(|p| std::fs::read(p).expect("couldn't read the EXE"));
+    if exe.is_some() { note_fast_boot(&mut bus, &bios); }
     let mut cpu = Cpu::new();
 
     // Boot the BIOS and show what it prints on its debug output (TTY), until it's

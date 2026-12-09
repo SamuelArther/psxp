@@ -22,7 +22,7 @@ mod boot;
 mod card;
 mod cdrom;
 mod exec;
-mod font;
+mod bootscreen;
 mod fs;
 mod gpu;
 mod heap;
