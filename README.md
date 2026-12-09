@@ -23,6 +23,8 @@ The same rules as Sprite0: our own code, accuracy proven by testing, and stable 
 
 ## Playing
 
+**Download the beta:** ready-to-run builds (no Rust needed) are on the [Releases page](https://github.com/SamuelArther/psxp/releases). Windows has the full emulator; the Linux and macOS builds run headless for now.
+
 ```
 psxp                      play the PS1 disc in your CD drive (if there is one)
 psxp game.cue             or a disc image: .cue/.bin, .iso, .chd, .pbp, .m3u
