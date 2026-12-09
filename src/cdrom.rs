@@ -718,10 +718,26 @@ fn push_mixed(q: &mut VecDeque<(i16, i16)>, l: i16, r: i16, v: [u8; 4]) {
 struct XaDecoder {
     /// last two decoded samples per channel (left, right)
     old: [[i32; 2]; 2],
-    /// resampler: position between input samples (0..1 in 1/65536 units) and the last input samples
-    phase: [u32; 2],
-    prev: [i32; 2],
+    /// the zigzag resampler: the last 32 samples per channel, where the next one goes, and
+    /// how many more samples until the next batch of 7 output samples
+    ring: [[i32; 32]; 2],
+    p: usize,
+    sixstep: u32,
 }
+
+/// The 7 zigzag filters (psx-spx "CDROM XA Audio ADPCM Compression", 25-point Zigzag
+/// Interpolation). Every 6 samples at 37800Hz become 7 samples at 44100Hz; output k is made
+/// from the last 29 samples, each multiplied by ZIGZAG[k][i] / 0x8000.
+const ZIGZAG: [[i32; 29]; 7] = [
+    [0, 0, 0, 0, 0, -2, 10, -34, 65, -84, 52, 9, -266, 1024, -2680, 9036, 26516, -6016, 3021, -1571, 848, -365, 107, 10, -16, 17, -8, 3, -1],
+    [0, 0, 0, -2, 0, 3, -19, 60, -75, 162, -227, 306, -67, -615, 3229, 29883, -4532, 2488, -1471, 882, -424, 166, -27, 5, 6, -8, 3, -1, 0],
+    [0, 0, -1, 3, -2, -5, 31, -74, 179, -402, 689, -926, 1272, -1446, 31033, -1446, 1272, -926, 689, -402, 179, -74, 31, -5, -2, 3, -1, 0, 0],
+    [0, -1, 3, -8, 6, 5, -27, 166, -424, 882, -1471, 2488, -4532, 29883, 3229, -615, -67, 306, -227, 162, -75, 60, -19, 3, 0, -2, 0, 0, 0],
+    [-1, 3, -8, 17, -16, 10, 107, -365, 848, -1571, 3021, -6016, 26516, 9036, -2680, 1024, -266, 9, 52, -84, 65, -34, 10, -1, 0, 1, 0, 0, 0],
+    [2, -8, 16, -35, 43, 26, -235, 635, -1352, 2810, -5882, 21472, 15367, -4681, 2062, -839, 347, -68, -23, 70, -35, 17, -5, 0, 0, 0, 0, 0, 0],
+    [-5, 17, -35, 70, -23, -68, 347, -839, 2062, -4681, 15367, 21472, -5882, 2810, -1352, 635, -235, 26, 43, -35, 16, -8, 2, 0, 0, 0, 0, 0, 0],
+];
+
 
 const XA_POS: [i32; 4] = [0, 60, 115, 98];
 const XA_NEG: [i32; 4] = [0, 0, -52, -55];
@@ -758,28 +774,34 @@ impl XaDecoder {
             }
         }
         if !stereo { right = left.clone(); }
-        // turn 37.8k / 18.9k into 44.1k
-        // TODO(accuracy): the real chip uses a 7-tap "zigzag" filter here; this is linear.
-        let step = ((rate as u64) << 16) / 44_100;
-        let n = left.len().min(right.len());
-        let mut i = 0usize;
-        let mut pos = self.phase[0] as u64;
-        let (mut pl, mut pr) = (self.prev[0], self.prev[1]);
-        while i < n {
-            let f = pos as i64 & 0xffff;
-            let (cl, cr) = (left[i] as i64, right[i] as i64);
-            let l = (pl as i64 * (0x10000 - f) + cl * f) >> 16;
-            let r = (pr as i64 * (0x10000 - f) + cr * f) >> 16;
-            push_mixed(out, l as i16, r as i16, vol);
-            pos += step;
-            while pos >= 0x10000 && i < n {
-                pos -= 0x10000;
-                pl = left[i]; pr = right[i];
-                i += 1;
-            }
+        // turn 37.8k into 44.1k with the zigzag filters. At 18.9k every sample goes in
+        // twice, making it 37.8k first. (psx-spx isn't sure exactly how the chip does 18.9k;
+        // doubling keeps the pitch and length right.)
+        let copies = if rate == 18_900 { 2 } else { 1 };
+        for i in 0..left.len().min(right.len()) {
+            for _ in 0..copies { self.zigzag_in(left[i], right[i], out, vol); }
         }
-        self.phase = [pos as u32, 0];
-        self.prev = [pl, pr];
+    }
+
+    /// One 37800Hz sample pair in; every 6th one, 7 44100Hz sample pairs out.
+    fn zigzag_in(&mut self, l: i32, r: i32, out: &mut VecDeque<(i16, i16)>, vol: [u8; 4]) {
+        self.ring[0][self.p & 31] = l;
+        self.ring[1][self.p & 31] = r;
+        self.p = self.p.wrapping_add(1);
+        if self.sixstep <= 1 {
+            self.sixstep = 6;
+            for table in &ZIGZAG {
+                let mut sum = [0i32; 2];
+                for (ch, s) in sum.iter_mut().enumerate() {
+                    for i in 1..=29 {
+                        *s += self.ring[ch][self.p.wrapping_sub(i) & 31] * table[i - 1] / 0x8000;
+                    }
+                }
+                push_mixed(out, sum[0].clamp(-0x8000, 0x7fff) as i16, sum[1].clamp(-0x8000, 0x7fff) as i16, vol);
+            }
+        } else {
+            self.sixstep -= 1;
+        }
     }
 }
 
@@ -792,9 +814,27 @@ fn lba_to_msf_raw(x: u32) -> (u8, u8, u8) { ((x / 75 / 60) as u8, (x / 75 % 60) 
 fn bcd(v: u8) -> u8 { (v >> 4) * 10 + (v & 0xf) }
 fn to_bcd(v: u8) -> u8 { ((v / 10) << 4) | (v % 10) }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// XA audio: every 6 samples at 37800Hz come out as 7 at 44100Hz, and a steady input
+    /// comes out steady (the zigzag tables add up to about 0.906, so a bit quieter).
+    #[test]
+    fn xa_zigzag_makes_7_samples_from_6() {
+        let mut x = XaDecoder::default();
+        let mut out = VecDeque::new();
+        let full = [0x80, 0, 0, 0x80]; // CD volume: left->left, right->right at 100%
+        for _ in 0..600 { x.zigzag_in(10_000, -10_000, &mut out, full); }
+        assert_eq!(out.len(), 700);
+        let (l, r) = out[650];
+        assert!((l as i32 - 9_060).abs() < 30 && (r as i32 + 9_060).abs() < 30, "steady input stays steady: {l} {r}");
+        // the 7 filters add up to slightly different totals (29669..29725 out of 32768), so a
+        // steady input comes out with a tiny zigzag (psx-spx: "inaudible 22050Hz noise")
+        let batch: Vec<i16> = out.iter().skip(693).map(|s| s.0).collect();
+        assert_eq!(batch, [9055, 9071, 9056, 9071, 9055, 9063, 9063]);
+    }
 
     #[test]
     fn msf_round_trip() {
