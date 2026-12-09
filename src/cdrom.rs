@@ -124,6 +124,16 @@ pub struct CdRom {
     xa: XaDecoder,
     /// play position inside the current track, for "report" mode
     report_count: u32,
+
+    // ----- the lid (for swapping discs) -----
+    lid_open: bool,
+    /// after the lid opens, the motor takes a moment to stop spinning
+    spin_down: i64,
+    /// after the lid closes on a disc, the drive spins up and reads the new table of
+    /// contents; until then it can't read anything
+    toc_timer: i64,
+    /// a disc waiting to go in, and how long until the lid shuts on it (disc swap)
+    swap: Option<(i64, Option<Box<dyn Disc + Send>>)>,
 }
 
 impl CdRom {
@@ -162,6 +172,10 @@ impl CdRom {
             audio: VecDeque::new(),
             xa: XaDecoder::default(),
             report_count: 0,
+            lid_open: false,
+            spin_down: 0,
+            toc_timer: 0,
+            swap: None,
         }
     }
 
@@ -178,14 +192,53 @@ impl CdRom {
         self.drive = Drive::Idle;
     }
 
-    /// Take the disc out (the lid stays open until a new disc goes in).
-    #[allow(dead_code)]
-    pub fn eject(&mut self) {
+    /// Open the lid. Like on the real drive (psx-spx "CDROM Controller", Getstat bit 4):
+    ///   - anything it was doing stops; if the motor was on, the CPU gets an INT5 error
+    ///     (code 08h, "door opened")
+    ///   - stat bit 4 ("shell open") turns on, and stays on until a Getstat command after
+    ///     the lid is shut again (that's how games notice a disc was changed)
+    ///   - the motor spins down
+    pub fn open_lid(&mut self) {
+        if self.lid_open { return; }
+        self.lid_open = true;
+        if self.stat & STAT_MOTOR != 0 {
+            // (the first byte is what a real PS1 sends here: ps1-tests cdrom/disc-swap/psx.log)
+            self.ready.push_back(Answer { int: 5, bytes: vec![STAT_ERROR, 0x08] });
+            self.spin_down = CPU_HZ / 2;
+        }
+        self.halt();
+        self.second = None;
         self.disc = None;
-        self.stat = STAT_SHELL_OPEN;
-        self.drive = Drive::Idle;
-        self.sectors.clear();
+        self.toc_timer = 0;
+        self.stat = STAT_SHELL_OPEN | (self.stat & STAT_MOTOR);
     }
+
+    /// Shut the lid, with a disc in it or not. With a disc, the drive spins up and reads its
+    /// table of contents (about a second) before it can read again.
+    pub fn close_lid(&mut self, d: Option<Box<dyn Disc + Send>>) {
+        self.lid_open = false;
+        self.spin_down = 0;
+        if let Some(mut d) = d {
+            let lic = d.read_data(4).unwrap_or_default();
+            let text = String::from_utf8_lossy(&lic).to_string();
+            self.region = if text.contains("Amer") { *b"SCEA" } else if text.contains("Euro") { *b"SCEE" } else { *b"SCEI" };
+            self.disc = Some(d);
+            self.stat |= STAT_MOTOR;
+            self.toc_timer = CPU_HZ;
+            self.lba = 0;
+        } else {
+            self.stat &= !STAT_MOTOR;
+        }
+    }
+
+    /// Swap discs the way a person would: open the lid, wait a second, put the new disc in
+    /// (or none), and shut it.
+    pub fn swap_disc(&mut self, d: Option<Box<dyn Disc + Send>>) {
+        self.open_lid();
+        self.swap = Some((CPU_HZ, d));
+    }
+
+    pub fn lid_is_open(&self) -> bool { self.lid_open }
 
     pub fn debug(&self) -> String {
         format!("cd: flags={:02x} enable={:02x} drive={:?} ready={} sectors={} busy={} second={}", self.irq_flags, self.irq_enable, self.drive, self.ready.len(), self.sectors.len(), self.busy, self.second.is_some())
@@ -305,11 +358,12 @@ impl CdRom {
     fn run_command(&mut self, cmd: u8, p: Vec<u8>) {
         self.busy = false;
         if std::env::var_os("PSXP_TRACE_CD").is_some() { eprintln!("cd cmd {cmd:02x} {p:02x?} lba={}", self.lba); }
-        let no_disc = self.disc.is_none();
+        // no disc, or a new disc that the drive is still spinning up / reading the TOC of
+        let no_disc = self.disc.is_none() || self.toc_timer > 0;
         let first = match cmd {
             0x01 => { // Getstat: also clears the "lid was opened" flag once the lid is shut
                 let a = self.ok();
-                if !no_disc { self.stat &= !STAT_SHELL_OPEN; }
+                if !self.lid_open { self.stat &= !STAT_SHELL_OPEN; }
                 a
             }
             0x02 => { // Setloc mm ss ff
@@ -364,7 +418,7 @@ impl CdRom {
                 let a = self.ok();
                 self.halt();
                 self.mode = 0x20;
-                self.stat = if no_disc { STAT_SHELL_OPEN } else { STAT_MOTOR };
+                self.stat = if self.lid_open || self.disc.is_none() { STAT_SHELL_OPEN } else { STAT_MOTOR };
                 self.muted = false;
                 self.later(INIT_DONE, 2);
                 a
@@ -421,7 +475,9 @@ impl CdRom {
                 }
             }
             0x1a => { // GetID: is there a licensed PlayStation disc in here?
-                if no_disc {
+                if self.toc_timer > 0 && self.disc.is_some() {
+                    self.error(0x80) // still reading the new disc's TOC: "not ready yet"
+                } else if no_disc {
                     Answer { int: 5, bytes: vec![0x08, 0x40, 0, 0, 0, 0, 0, 0] }
                 } else {
                     let a = self.ok();
@@ -486,6 +542,19 @@ impl CdRom {
     /// Advance time. Returns true when the drive raises its interrupt.
     pub fn tick(&mut self, cycles: u32) -> bool {
         let c = cycles as i64;
+        // 0) the lid: motor spinning down, a swap waiting to close the lid, a TOC being read
+        if self.spin_down > 0 {
+            self.spin_down -= c;
+            if self.spin_down <= 0 && self.lid_open { self.stat &= !STAT_MOTOR; }
+        }
+        if let Some((t, _)) = &mut self.swap {
+            *t -= c;
+            if *t <= 0 {
+                let (_, d) = self.swap.take().unwrap();
+                self.close_lid(d);
+            }
+        }
+        if self.toc_timer > 0 { self.toc_timer -= c; }
         // 1) the command being acknowledged
         if self.command.is_some() {
             self.command_timer -= c;
@@ -748,5 +817,73 @@ mod tests {
         cd.write(0, 1);
         assert_eq!(cd.read(3) & 7, 3);
         assert_eq!(cd.read(1), STAT_SHELL_OPEN);
+    }
+
+    /// a tiny disc: one data track of 200 blank sectors
+    struct Blank;
+    impl Disc for Blank {
+        fn tracks(&self) -> &[disc::Track] {
+            static T: [disc::Track; 1] = [disc::Track { number: 1, audio: false, start: 0 }];
+            &T
+        }
+        fn length(&self) -> u32 { 200 }
+        fn read_raw(&mut self, _: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> { out.fill(0); Ok(()) }
+    }
+
+    /// send a command and collect the answers that arrive within `ms` milliseconds
+    fn send(cd: &mut CdRom, cmd: u8, ms: i64) -> Vec<(u8, Vec<u8>)> {
+        cd.write(0, 0); cd.write(1, cmd);
+        wait(cd, ms)
+    }
+    fn wait(cd: &mut CdRom, ms: i64) -> Vec<(u8, Vec<u8>)> {
+        let mut got = vec![];
+        for _ in 0..ms * CPU_HZ / 1000 / 1000 {
+            if cd.tick(1000) {
+                cd.write(0, 1);
+                let int = cd.read(3) & 7;
+                let n = cd.response.len();
+                let bytes = (0..n).map(|_| cd.read(1)).collect();
+                got.push((int, bytes));
+                cd.write(3, 0x1f); // acknowledge
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn opening_and_closing_the_lid() {
+        let mut cd = CdRom::new();
+        cd.write(0, 1); cd.write(2, 0x1f);
+        cd.insert(Box::new(Blank));
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_MOTOR])]);
+        // open: INT5 "door opened", then the shell bit stays on while it's open
+        cd.open_lid();
+        assert_eq!(wait(&mut cd, 5), vec![(5, vec![STAT_ERROR, 0x08])]);
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_SHELL_OPEN | STAT_MOTOR])]);
+        wait(&mut cd, 600); // motor stops
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_SHELL_OPEN])]);
+        assert_eq!(send(&mut cd, 0x06, 20)[0].0, 5, "can't read with the lid open");
+        // close with a disc: the shell bit is still reported once, then cleared
+        cd.close_lid(Some(Box::new(Blank)));
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_SHELL_OPEN | STAT_MOTOR])]);
+        assert_eq!(send(&mut cd, 0x01, 20), vec![(3, vec![STAT_MOTOR])]);
+        // while the TOC is being read: "not ready"; a second later it reads again
+        assert_eq!(send(&mut cd, 0x1a, 20), vec![(5, vec![STAT_MOTOR | STAT_ERROR, 0x80])]);
+        wait(&mut cd, 1000);
+        let id = send(&mut cd, 0x1a, 50);
+        assert_eq!(id[1].0, 2, "GetID works again: {id:?}");
+    }
+
+    #[test]
+    fn swap_disc_closes_the_lid_a_second_later() {
+        let mut cd = CdRom::new();
+        cd.write(0, 1); cd.write(2, 0x1f);
+        cd.insert(Box::new(Blank));
+        cd.swap_disc(Some(Box::new(Blank)));
+        assert!(cd.lid_is_open());
+        wait(&mut cd, 900);
+        assert!(cd.lid_is_open());
+        wait(&mut cd, 200);
+        assert!(!cd.lid_is_open() && cd.disc.is_some());
     }
 }

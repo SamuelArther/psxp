@@ -136,9 +136,15 @@ pub trait Platform {
 // new chip in is a one-line change.
 // ======================================================================================
 
-/// Put a disc in the drive. `arg` is a drive letter like "D:" or a .cue/.bin path.
+/// Put a disc in the drive. `arg` is a drive letter like "D:" or a disc image
+/// (.cue .bin .iso .chd .pbp .m3u).
 fn insert_disc(bus: &mut Bus, arg: &str) -> Result<(), String> {
     crate::cdrom::insert(&mut bus.cdrom, arg).map_err(|e| format!("couldn't put \"{arg}\" in the drive: {e}"))
+}
+
+/// A short name for a disc in messages ("Game (Disc 2).chd").
+fn disc_name(arg: &str) -> String {
+    std::path::Path::new(arg).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| arg.to_string())
 }
 
 /// Take the sound the SPU made since last time (interleaved stereo, 44.1 kHz).
@@ -444,29 +450,66 @@ struct Machine {
     exe_file: Option<Vec<u8>>,
     exe: Option<Vec<u8>>,
     disc: Option<String>,
+    /// every disc of the game (an .m3u or multi-disc .pbp has several), and which one is in
+    discs: Vec<String>,
+    disc_now: usize,
     tty_line: String,
     cards: CardSaver,
 }
 
 impl Machine {
     fn new(bios: Vec<u8>, exe_file: Option<Vec<u8>>, disc: Option<String>) -> Self {
+        Self::with_disc(bios, exe_file, disc, 0)
+    }
+
+    /// `disc_now`: which of the game's discs is in the drive (0 = the first)
+    fn with_disc(bios: Vec<u8>, exe_file: Option<Vec<u8>>, disc: Option<String>, disc_now: usize) -> Self {
+        let discs = match &disc {
+            Some(d) => crate::disc::playlist(d).unwrap_or_else(|e| { eprintln!("[psxp] {e}"); vec![d.clone()] }),
+            None => vec![],
+        };
+        let disc_now = disc_now.min(discs.len().saturating_sub(1));
         let mut m = Machine {
             cpu: Cpu::new(), bus: Bus::new(bios.clone()), bios,
-            exe: exe_file.clone(), exe_file, disc, tty_line: String::new(),
+            exe: exe_file.clone(), exe_file, disc, discs, disc_now, tty_line: String::new(),
             cards: CardSaver { paths: memcard_paths(), home: memcard_paths(), last_scan: None, last_busy: [None; 2], on_disk: [Vec::new(), Vec::new()] },
         };
         attach_memcards(&mut m.bus, &mut m.cards);
         if m.exe.is_some() { crate::note_fast_boot(&mut m.bus, &m.bios); }
-        if let Some(d) = m.disc.clone() {
+        if let Some(d) = m.discs.get(m.disc_now).cloned() {
             if let Err(e) = insert_disc(&mut m.bus, &d) { eprintln!("[psxp] {e}"); }
+            else if m.discs.len() > 1 { println!("[psxp] disc {} of {} is in: {} (F6 = swap discs)", m.disc_now + 1, m.discs.len(), disc_name(&d)); }
         }
         m
     }
 
-    /// Like pressing the console's reset button (F2).
+    /// Like pressing the console's reset button (F2). The disc that's in stays in.
     fn reset(&mut self) {
         self.cards.update(&mut self.bus, true); // don't lose a save that's still waiting
-        *self = Machine::new(std::mem::take(&mut self.bios), self.exe_file.take(), self.disc.take());
+        *self = Machine::with_disc(std::mem::take(&mut self.bios), self.exe_file.take(), self.disc.take(), self.disc_now);
+    }
+
+    /// F6: open the lid, take the disc out, put the game's next disc in, shut the lid
+    /// (the drive does the waiting: about a second with the lid open).
+    fn swap_disc(&mut self) {
+        if self.bus.cdrom.lid_is_open() { println!("[psxp] the lid is already open (a swap is in progress)"); return; }
+        if self.discs.is_empty() {
+            println!("[psxp] lid opened and closed (no disc)");
+            self.bus.cdrom.swap_disc(None);
+            return;
+        }
+        self.disc_now = (self.disc_now + 1) % self.discs.len();
+        let next = self.discs[self.disc_now].clone();
+        match crate::disc::open(&next) {
+            Ok(d) => {
+                println!("[psxp] lid open; putting in disc {} of {}: {}", self.disc_now + 1, self.discs.len(), disc_name(&next));
+                self.bus.cdrom.swap_disc(Some(d));
+            }
+            Err(e) => {
+                eprintln!("[psxp] couldn't open disc {} ({}): {e}; the lid is left open with no disc", self.disc_now + 1, disc_name(&next));
+                self.bus.cdrom.open_lid();
+            }
+        }
     }
 
     /// Run until the GPU starts its next vertical blank: one TV frame.
@@ -566,6 +609,8 @@ struct Options {
     mute: bool,
     /// print the speed every second
     stats: bool,
+    /// press F6 (swap discs) at these frame numbers (for testing without a keyboard)
+    swap_at: Vec<u64>,
 }
 
 fn env_on(name: &str) -> bool { std::env::var(name).map(|v| !v.is_empty() && v != "0").unwrap_or(false) }
@@ -586,6 +631,7 @@ impl Options {
             uncapped: env_on("PSXP_UNCAPPED"),
             mute: env_on("PSXP_MUTE"),
             stats: env_on("PSXP_STATS"),
+            swap_at: env("PSXP_SWAP_DISC").map(|v| parse_list(&v)).unwrap_or_default(),
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -601,6 +647,7 @@ impl Options {
                 "--dump" => o.dump = parse_list(&val()?),
                 "--dump-dir" => o.dump_dir = val()?.into(),
                 "--wav" => o.wav = Some(val()?.into()),
+                "--swap-disc" => o.swap_at = parse_list(&val()?),
                 s if s.starts_with("--") => return Err(format!("unknown option {s}")),
                 s => o.target = Some(s.to_string()),
             }
@@ -619,7 +666,7 @@ pub fn play(args: &[String]) {
     let o = match Options::parse(args) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("{e}\nusage: psxp play [D: | game.cue | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE]");
+            eprintln!("{e}\nusage: psxp play [D: | game.cue/.bin/.iso/.chd/.pbp/.m3u | game.exe] [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--uncapped] [--mute] [--stats] [--bios builtin|FILE]");
             std::process::exit(2);
         }
     };
@@ -703,6 +750,8 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
                 Event::KeyDown { key: Key::F(2), .. } => { m.reset(); println!("[psxp] reset"); }
                 // F3: the DualShock's ANALOG button (switches the red light / analog sticks on and off)
                 Event::KeyDown { key: Key::F(3), .. } => m.bus.pad.press_analog_button(0),
+                // F6: swap to the game's next disc (open the lid, change discs, close it)
+                Event::KeyDown { key: Key::F(6), .. } => m.swap_disc(),
                 // F5 / F9: save states will go here (not built yet)
                 Event::KeyDown { key: Key::F(5), .. } | Event::KeyDown { key: Key::F(9), .. } => {}
                 _ => {}
@@ -751,6 +800,7 @@ fn run(p: &mut dyn Platform, mut m: Machine, o: &Options, title: &str) {
                 p.audio_write(out);
             }
 
+            if o.swap_at.contains(&emulated) { m.swap_disc(); }
             if o.dump.contains(&emulated) {
                 display_frame(&m.bus.gpu, &mut frame);
                 let path = o.dump_dir.join(format!("frame_{emulated:05}.png"));
