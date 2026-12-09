@@ -73,6 +73,34 @@ def compose():
     return [int(v / peak * 0.85 * 32767) for v in out]
 
 
+def compose_chime():
+    """Screen 2's chime: three quick bright bells climbing up over a soft glow, about 3 s."""
+    n = int(RATE * 3.0)
+    out = [0.0] * n
+    for k, b in enumerate(['D6', 'F#6', 'A6', 'D7']):
+        start = int((0.0 + k * 0.07) * RATE)
+        f = note(b)
+        for i in range(n - start):
+            t = i / RATE
+            env = math.exp(-t * 2.4) * min(1, t / 0.003)
+            v = math.sin(2 * math.pi * f * t) + 0.4 * math.sin(2 * math.pi * f * 3.01 * t) * math.exp(-t * 5)
+            out[start + i] += (0.16 - 0.02 * k) * env * v
+    for nn in ('D4', 'A4', 'F#5'):
+        f = note(nn)
+        for i in range(n):
+            t = i / RATE
+            env = min(1, t / 0.12) * math.exp(-t * 1.3)
+            out[i] += 0.07 * env * (math.sin(2 * math.pi * f * t) + 0.3 * math.sin(4 * math.pi * f * t))
+    for d, g in ((0.09, 0.3), (0.17, 0.18), (0.26, 0.1)):
+        k = int(d * RATE)
+        for i in range(n - 1, k - 1, -1):
+            out[i] += out[i - k] * g
+    for i in range(int(0.3 * RATE)):
+        out[n - 1 - i] *= i / (0.3 * RATE)
+    peak = max(abs(v) for v in out)
+    return [int(v / peak * 0.8 * 32767) for v in out]
+
+
 # ---------------- SPU ADPCM encoder ----------------
 FILT = [(0, 0), (60, 0), (115, -52), (98, -55), (122, -60)]
 
@@ -130,6 +158,9 @@ def decode(adpcm):
 
 
 if __name__ == '__main__':
+    chime = encode(compose_chime())
+    open('bootchime.adpcm', 'wb').write(chime)
+    print(f'bootchime.adpcm: {len(chime)} bytes')
     pcm = compose()
     adpcm = encode(pcm)
     open('bootsound.adpcm', 'wb').write(adpcm)

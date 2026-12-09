@@ -31,6 +31,7 @@ TEX_X, TEX_Y = 640, 0      # where the letter texture lives in VRAM (off-screen)
 
 FONT = 'ZillaSlab-Bold.ttf'
 SOUND_ADPCM = 'bootsound.adpcm'     # made by bootsound.py
+CHIME_ADPCM = 'bootchime.adpcm'     # screen 2's chime, also made by bootsound.py
 SOUND_FRAMES = 318                  # how long the sound lasts, in frames (5.3 s)
 
 
@@ -149,7 +150,7 @@ def letters(bm):
     return runs
 
 
-def build(data_addr, sample):
+def build(data_addr, sample, chime_offset):
     """data_addr: where the stream itself will sit in RAM (the sound data goes right after it)."""
     # every piece of text, stacked into one texture (white letters, 0 = see-through)
     pieces = {
@@ -232,6 +233,13 @@ def build(data_addr, sample):
         gp0(scene(k, placed)); wait(1)
     # screen 2 (on a real boot this one only shows when there's a game disc in)
     gp0(scene2(0, placed2)); wait(20)
+    # the chime on voices 2 (left) and 3 (right)
+    for v, (vl, vr) in ((2, (0x3FFF, 0)), (3, (0, 0x3FFF))):
+        b = SPU + v * 16
+        w16(b + 0, vl); w16(b + 2, vr); w16(b + 4, 0x0800)
+        w16(b + 6, (SPU_ADDR + chime_offset) // 8)
+        w16(b + 8, 0x000F); w16(b + 10, 0x1FC0)
+    w16(0x1F801D88, 0x000C)                           # key on voices 2 + 3
     for k in [i / 30 for i in range(31)] + [1.0] * 150 + [1 - i / 30 for i in range(31)]:
         gp0(scene2(k, placed2)); wait(1)
     stream.append(0xC0000000)                         # end
@@ -292,8 +300,9 @@ def make_exe(path):
     code, labels, fix = program(0)
     data_addr = base + len(code) * 4
     code, labels, fix = program(data_addr)
-    sample = open(SOUND_ADPCM, 'rb').read()
-    stream = build(data_addr, sample)
+    first = open(SOUND_ADPCM, 'rb').read()
+    sample = first + open(CHIME_ADPCM, 'rb').read()
+    stream = build(data_addr, sample, len(first))
     for at, kind, lab in fix:
         if kind == 'b': code[at] |= (labels[lab] - at - 1) & 0xffff
         else: code[at] |= ((base + labels[lab] * 4) >> 2) & 0x3ffffff
