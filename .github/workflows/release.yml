@@ -1,0 +1,84 @@
+# Builds PSXP for download, so nobody needs Rust installed to try the beta.
+# Push a tag like v0.1.0 (or run it by hand from the Actions tab: that only builds and tests).
+# A tag makes a GitHub PRE-release named "PSXP 0.x beta": nothing is "released" until it's
+# completely done (Samuel's rule), so this never makes a normal release.
+# No games, BIOS files or firmware are ever packed in.
+# PSXP's own clean-room BIOS (bios/psxp-bios.bin) is built into the program, so that one is included.
+name: Beta release
+
+on:
+  push:
+    tags: ['v0.*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: ubuntu-latest
+            target: linux-x64-headless
+          - os: macos-latest
+            target: macos-arm64-headless
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        # tests that need games, BIOS files or big downloaded test suites skip themselves here
+        run: cargo test --release --locked
+      - name: Pack
+        shell: bash
+        run: |
+          VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          DIR=psxp-$VER-${{ matrix.target }}
+          mkdir "$DIR"
+          if [ "$RUNNER_OS" = Windows ]; then cp target/release/psxp.exe "$DIR/"; else cp target/release/psxp "$DIR/"; fi
+          cp README.md "$DIR/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$DIR.zip" "$DIR" >/dev/null; else tar czf "$DIR.tar.gz" "$DIR"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            *.zip
+            *.tar.gz
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v0.')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Make the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$VER" != "$GITHUB_REF_NAME" ]; then echo "tag $GITHUB_REF_NAME doesn't match Cargo.toml's version $VER"; exit 1; fi
+          case "$VER" in 0.*) ;; *) echo "only 0.x betas are made here"; exit 1;; esac
+          cat > notes.md <<'NOTES'
+          PSXP @VER@ **beta**: playable, still closing its last gaps. Part of [fROM0](https://github.com/SamuelArther/fROM0).
+
+          - **Windows** (`windows-x64.zip`): the full emulator. Unzip it and run `psxp.exe` from a terminal (see the README for the commands).
+          - **Linux / macOS** (`-headless`): the window, sound and controllers are Windows-only for now, so these run games without a window (screenshots, `.wav` recordings, tests).
+          - PSXP's own clean-room BIOS is built in, so it runs without one. Sony's BIOS is never included.
+
+          No games or BIOS dumps are included: use your own.
+
+          © fROM0, Samuel Arther 2026
+          NOTES
+          sed -i "s/@VER@/$VER/" notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --prerelease --verify-tag --title "PSXP $VER beta" --notes-file notes.md

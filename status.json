@@ -1,0 +1,65 @@
+{
+  "name": "PSXP",
+  "console": "PlayStation",
+  "status": "beta",
+  "version": "0.1.0",
+  "updated": "2026-12-09",
+  "suites": [
+    {
+      "name": "Unit tests",
+      "pass": 82,
+      "fail": 0,
+      "skip": 0,
+      "total": 82,
+      "note": "cargo test --release"
+    },
+    {
+      "name": "ps1-tests (Sony's BIOS)",
+      "pass": 34,
+      "fail": 0,
+      "skip": 0,
+      "total": 34,
+      "note": "compared with captures from a real PlayStation"
+    },
+    {
+      "name": "ps1-tests (PSXP's own BIOS)",
+      "pass": 34,
+      "fail": 0,
+      "skip": 0,
+      "total": 34,
+      "note": "compared with captures from a real PlayStation"
+    },
+    {
+      "name": "Peter Lemon CPU/GTE (Sony's BIOS)",
+      "pass": 31,
+      "fail": 0,
+      "skip": 0,
+      "total": 31,
+      "note": ""
+    },
+    {
+      "name": "Peter Lemon CPU/GTE (PSXP's own BIOS)",
+      "pass": 31,
+      "fail": 0,
+      "skip": 0,
+      "total": 31,
+      "note": ""
+    },
+    {
+      "name": "amidog psxtest_cpu + psxtest_cpx (Sony's BIOS)",
+      "pass": 2,
+      "fail": 0,
+      "skip": 0,
+      "total": 2,
+      "note": ""
+    },
+    {
+      "name": "amidog psxtest_cpu + psxtest_cpx (PSXP's own BIOS)",
+      "pass": 2,
+      "fail": 0,
+      "skip": 0,
+      "total": 2,
+      "note": ""
+    }
+  ]
+}
