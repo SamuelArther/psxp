@@ -637,13 +637,9 @@ impl CdRom {
         let mut raw = Box::new([0u8; RAW_SECTOR]);
         let lba = self.lba;
         let Some(d) = self.disc.as_mut() else { return };
-        let got = if lba >= d.length() { Some(Err(std::io::Error::other("end of disc"))) } else { d.try_read_raw(lba, &mut raw) };
-        let Some(got) = got else {
-            // a real drive hasn't caught up yet: this sector shows up a little later,
-            // like on a slow drive, instead of freezing the whole emulator
-            self.drive_timer += self.sector_time() / 8 - self.sector_time();
-            return;
-        };
+        // (a real CD drive may make us wait here for the sector: the game must see exactly the
+        // same timing every time, so we wait rather than let the PC drive's speed leak in)
+        let got = if lba >= d.length() { Err(std::io::Error::other("end of disc")) } else { d.read_raw(lba, &mut raw) };
         self.lba += 1;
         if got.is_err() {
             // reading off the end of the disc or a bad spot

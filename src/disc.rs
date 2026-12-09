@@ -42,12 +42,6 @@ pub trait Disc {
     /// read one raw 2352-byte sector
     fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()>;
 
-    /// Like read_raw, but never makes the emulator wait: returns None if the sector isn't
-    /// ready yet (a real drive still seeking). Discs that are always instant just read.
-    fn try_read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> Option<std::io::Result<()>> {
-        Some(self.read_raw(lba, out))
-    }
-
     /// "the laser is about to go here": a chance to start fetching early
     fn hint(&mut self, _lba: u32) {}
 
@@ -81,6 +75,10 @@ pub mod windows_drive {
     const IOCTL_CDROM_READ_TOC: u32 = 0x0002_4000;
     const IOCTL_CDROM_RAW_READ: u32 = 0x0002_403e;
     const IOCTL_STORAGE_CHECK_VERIFY: u32 = 0x002d_4800;
+    const IOCTL_CDROM_SET_SPEED: u32 = 0x0002_4060;
+    /// How fast we ask the drive to spin: 4x (706 KB/s). The PS1 itself reads at 2x, so this
+    /// is plenty, and a drive at 4x is much quieter than one spinning flat out at 48x.
+    const GENTLE_SPEED_KB: u16 = 4 * 176;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -139,6 +137,12 @@ pub mod windows_drive {
             let mut d = WindowsDrive { h, tracks: vec![], length: 0, cache: vec![], cache_start: 0 };
             // is there a disc in it?
             ioctl(h, IOCTL_STORAGE_CHECK_VERIFY, &[], &mut [])?;
+            // ask it to spin gently (CDROM_SET_SPEED: request 0 = set speed, read speed in KB/s,
+            // write speed, rotation 0 = default). Some drives ignore this; that's fine.
+            let mut speed = [0u8; 12];
+            speed[4..6].copy_from_slice(&GENTLE_SPEED_KB.to_le_bytes());
+            speed[6..8].copy_from_slice(&0xffffu16.to_le_bytes());
+            let _ = ioctl(h, IOCTL_CDROM_SET_SPEED, &speed, &mut []);
             d.read_toc()?;
             Ok(d)
         }
@@ -462,9 +466,10 @@ pub fn read_root_file(d: &mut dyn Disc, name: &str) -> std::io::Result<Option<Ve
 }
 
 // ---------------------------------------------------------------------------------
-// Real drives are slow (a seek can take 1/5 of a second), and the emulator can't freeze
-// while it waits. So a helper thread owns the drive and reads ahead of the laser; the
-// CD-ROM chip just picks up sectors once they're in memory.
+// Real drives are slow (a seek can take 1/5 of a second). A helper thread owns the drive
+// and reads ahead of the laser, so the sector the CD-ROM chip wants is almost always in
+// memory already. When it isn't, the emulator waits for it: the game must see exactly the
+// same timing every run, whatever the PC's drive is doing.
 // ---------------------------------------------------------------------------------
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
@@ -518,7 +523,7 @@ impl Background {
         Background { tracks, length, shared, thread: Some(thread) }
     }
 
-    fn take(&self, lba: u32, out: &mut [u8; RAW_SECTOR], wait: bool) -> Option<std::io::Result<()>> {
+    fn take(&self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
         let (lock, cv) = &*self.shared;
         let mut g = lock.lock().unwrap();
         // move the read-ahead window if the laser is outside it
@@ -531,9 +536,8 @@ impl Background {
                 };
                 // reading this one moves the window forward
                 if g.want < lba { g.want = lba; cv.notify_all(); }
-                return Some(res);
+                return res;
             }
-            if !wait { return None; }
             g = cv.wait(g).unwrap();
         }
     }
@@ -551,10 +555,7 @@ impl Disc for Background {
     fn info(&self) -> String { "real CD drive".into() }
     fn length(&self) -> u32 { self.length }
     fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
-        self.take(lba, out, true).unwrap()
-    }
-    fn try_read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> Option<std::io::Result<()>> {
-        self.take(lba, out, false)
+        self.take(lba, out)
     }
     fn hint(&mut self, lba: u32) {
         let (lock, cv) = &*self.shared;
