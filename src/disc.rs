@@ -3,9 +3,27 @@
 //! A PS1 disc is a list of 2352-byte raw sectors (sync, header, data, error correction).
 //! PSXP reads them from:
 //!   - a real disc in a real drive, live, sector by sector (like the console does)
-//!   - disc images (.bin/.cue) [coming next]
+//!   - disc images:
+//!       .cue + .bin   raw sectors, exactly as on the disc (the best kind of copy)
+//!       .bin / .img   raw sectors without a cue sheet (one data track)
+//!       .iso          only the 2048 data bytes of each sector (iso.rs rebuilds the rest)
+//!       .chd          MAME's compressed format (chd.rs)
+//!       .pbp          the PSP's format for PlayStation games (pbp.rs)
+//!       .m3u          a list of discs, for games on more than one disc
 //!
 //! Only reading. PSXP never writes to, ejects, or changes a drive.
+
+// rebuilding whole sectors (sync, header, EDC/ECC) from just their data
+pub mod sector;
+// the decompressors that compressed disc images need, written from their specs
+pub mod inflate;
+pub mod lzma;
+pub mod flac;
+pub mod zstd;
+// the disc image formats
+pub mod chd;
+pub mod iso;
+pub mod pbp;
 
 pub const RAW_SECTOR: usize = 2352;
 
@@ -33,12 +51,17 @@ pub trait Disc {
     /// "the laser is about to go here": a chance to start fetching early
     fn hint(&mut self, _lba: u32) {}
 
-    /// the 2048 data bytes of a Mode 2 Form 1 sector (what filesystems use)
+    /// the 2048 data bytes of a sector (what filesystems use). PlayStation discs are
+    /// Mode 2 (data after the 8-byte subheader, at 24); computer CDs are Mode 1 (at 16).
     fn read_data(&mut self, lba: u32) -> std::io::Result<Vec<u8>> {
         let mut raw = [0u8; RAW_SECTOR];
         self.read_raw(lba, &mut raw)?;
-        Ok(raw[24..24 + 2048].to_vec())
+        let at = if raw[15] == 1 { 16 } else { 24 };
+        Ok(raw[at..at + 2048].to_vec())
     }
+
+    /// a line about what kind of disc/image this is (for `psxp --disc`)
+    fn info(&self) -> String { String::new() }
 }
 
 // ---------------------------------------------------------------------------------
@@ -196,6 +219,7 @@ pub struct Image {
     length: u32,
     /// (first LBA, file, sector offset inside that file) for each piece of the disc
     parts: Vec<(u32, std::fs::File, u32)>,
+    kind: &'static str,
 }
 
 impl Image {
@@ -204,14 +228,14 @@ impl Image {
         if ext == "cue" { Self::open_cue(path) } else {
             let f = std::fs::File::open(path)?;
             let len = (f.metadata()?.len() / RAW_SECTOR as u64) as u32;
-            Ok(Image { tracks: vec![Track { number: 1, audio: false, start: 0 }], length: len, parts: vec![(0, f, 0)] })
+            Ok(Image { tracks: vec![Track { number: 1, audio: false, start: 0 }], length: len, parts: vec![(0, f, 0)], kind: "raw 2352-byte sectors, no cue sheet (one data track)" })
         }
     }
 
     fn open_cue(path: &std::path::Path) -> std::io::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let dir = path.parent().unwrap_or(std::path::Path::new("."));
-        let mut img = Image { tracks: vec![], length: 0, parts: vec![] };
+        let mut img = Image { tracks: vec![], length: 0, parts: vec![], kind: "cue sheet + raw .bin" };
         // where the current FILE starts on the disc, and how many sectors it has
         let mut file_start = 0u32;
         let mut file_len = 0u32;
@@ -259,6 +283,7 @@ fn msf_text(t: &str) -> u32 {
 
 impl Disc for Image {
     fn tracks(&self) -> &[Track] { &self.tracks }
+    fn info(&self) -> String { self.kind.into() }
     fn length(&self) -> u32 { self.length }
     fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
         use std::io::{Read, Seek, SeekFrom};
@@ -279,7 +304,91 @@ impl Disc for Image {
     }
 }
 
-/// Open whatever the player gave us: a drive letter ("D:"), a .cue, or a .bin.
+/// The kinds of disc image we can open.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Format { Cue, Bin, Iso, Chd, Pbp, M3u }
+
+/// Work out what kind of image a file is: by its first bytes where the format has a
+/// "magic" signature, otherwise by its extension.
+fn format_of(path: &std::path::Path) -> std::io::Result<Format> {
+    use std::io::Read;
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let mut head = [0u8; 16];
+    let mut f = std::fs::File::open(path)?;
+    let n = f.read(&mut head)?;
+    let size = f.metadata()?.len();
+    if n >= 8 && &head[..8] == b"MComprHD" { return Ok(Format::Chd); }
+    if n >= 4 && &head[..4] == b"\0PBP" { return Ok(Format::Pbp); }
+    match ext.as_str() {
+        "cue" => return Ok(Format::Cue),
+        "m3u" | "m3u8" => return Ok(Format::M3u),
+        _ => {}
+    }
+    // raw sectors start with the sync pattern (also catches 2352-byte ".iso" files)
+    if n >= 12 && head[..12] == sector::SYNC && size % RAW_SECTOR as u64 == 0 { return Ok(Format::Bin); }
+    if ext == "iso" || size % 2048 == 0 && is_iso9660(&mut f) { return Ok(Format::Iso); }
+    if matches!(ext.as_str(), "bin" | "img") { return Ok(Format::Bin); }
+    Err(std::io::Error::other(format!("{}: not a disc image PSXP knows (.cue .bin .img .iso .chd .pbp .m3u)", path.display())))
+}
+
+/// Does a 2048-byte-sector file have the ISO 9660 "CD001" mark in sector 16?
+fn is_iso9660(f: &mut std::fs::File) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut b = [0u8; 6];
+    f.seek(SeekFrom::Start(16 * 2048)).is_ok() && f.read_exact(&mut b).is_ok() && &b[1..6] == b"CD001"
+}
+
+/// Split "game.pbp?disc=2" into ("game.pbp", 2). ('?' can't be in a Windows file name,
+/// so it's safe to use for picking a disc inside a multi-disc .pbp.)
+fn split_disc_number(arg: &str) -> (&str, usize) {
+    match arg.rsplit_once("?disc=") {
+        Some((p, n)) => (p, n.parse().unwrap_or(1)),
+        None => (arg, 1),
+    }
+}
+
+/// Is this argument a disc (a drive letter or a disc image file)? A 512 KB .bin is a BIOS.
+pub fn looks_like_disc(arg: &str) -> bool {
+    let a = arg.trim_end_matches(['\\', '/']);
+    if a.len() == 2 && a.ends_with(':') { return true; }
+    let path = std::path::Path::new(split_disc_number(arg).0);
+    if !path.is_file() { return false; }
+    if std::fs::metadata(path).map(|m| m.len() == 512 * 1024).unwrap_or(false) { return false; }
+    format_of(path).is_ok()
+}
+
+/// Every disc a game has, in order. An .m3u lists them (one per line, relative to the
+/// .m3u's folder, # starts a comment); a multi-disc .pbp has them inside; anything else
+/// is just one disc.
+pub fn playlist(arg: &str) -> std::io::Result<Vec<String>> {
+    let (p, _) = split_disc_number(arg);
+    let path = std::path::Path::new(p);
+    if !path.is_file() { return Ok(vec![arg.to_string()]); }
+    match format_of(path)? {
+        Format::M3u => {
+            let dir = path.parent().unwrap_or(std::path::Path::new(""));
+            let text = std::fs::read_to_string(path)?;
+            let list: Vec<String> = text.lines()
+                .map(|l| l.trim().trim_start_matches('\u{feff}'))
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(|l| {
+                    let entry = std::path::Path::new(l);
+                    if entry.is_absolute() { l.to_string() } else { dir.join(entry).to_string_lossy().into_owned() }
+                })
+                .collect();
+            if list.is_empty() { return Err(std::io::Error::other(format!("{} lists no discs", path.display()))); }
+            Ok(list)
+        }
+        Format::Pbp if !arg.contains("?disc=") => {
+            let n = pbp::disc_count(path);
+            Ok(if n <= 1 { vec![arg.to_string()] } else { (1..=n).map(|i| format!("{arg}?disc={i}")).collect() })
+        }
+        _ => Ok(vec![arg.to_string()]),
+    }
+}
+
+/// Open whatever the player gave us: a drive letter ("D:") or any disc image
+/// (.cue .bin .img .iso .chd .pbp, or an .m3u list, which opens its first disc).
 pub fn open(arg: &str) -> std::io::Result<Box<dyn Disc + Send>> {
     let a = arg.trim_end_matches(['\\', '/']);
     #[cfg(windows)]
@@ -287,7 +396,42 @@ pub fn open(arg: &str) -> std::io::Result<Box<dyn Disc + Send>> {
         let d = windows_drive::WindowsDrive::open(a)?;
         return Ok(Box::new(Background::new(Box::new(d))));
     }
-    Ok(Box::new(Image::open(std::path::Path::new(arg))?))
+    let (p, number) = split_disc_number(arg);
+    let path = std::path::Path::new(p);
+    let err = |e: String| std::io::Error::other(e);
+    Ok(match format_of(path)? {
+        Format::Cue | Format::Bin => Box::new(Image::open(path)?),
+        Format::Iso => Box::new(iso::Iso::open(path)?),
+        Format::Chd => Box::new(chd::ChdDisc::open(path).map_err(err)?),
+        Format::Pbp => Box::new(pbp::Pbp::open(path, number).map_err(err)?),
+        Format::M3u => return open(&playlist(arg)?[0]),
+    })
+}
+
+/// Read two discs sector by sector and check they're the same: same tracks, same length,
+/// same 2352 bytes in every sector. Returns how many sectors matched, or what differs.
+pub fn compare(a: &mut dyn Disc, b: &mut dyn Disc) -> Result<u32, String> {
+    let ta: Vec<(u8, bool, u32)> = a.tracks().iter().map(|t| (t.number, t.audio, t.start)).collect();
+    let tb: Vec<(u8, bool, u32)> = b.tracks().iter().map(|t| (t.number, t.audio, t.start)).collect();
+    if ta != tb { return Err(format!("tracks differ: {ta:?} vs {tb:?}")); }
+    if a.length() != b.length() { return Err(format!("lengths differ: {} vs {} sectors", a.length(), b.length())); }
+    let (mut x, mut y) = ([0u8; RAW_SECTOR], [0u8; RAW_SECTOR]);
+    for lba in 0..a.length() {
+        a.read_raw(lba, &mut x).map_err(|e| format!("sector {lba}: {e}"))?;
+        b.read_raw(lba, &mut y).map_err(|e| format!("sector {lba}: {e}"))?;
+        if x != y {
+            let at = x.iter().zip(&y).position(|(p, q)| p != q).unwrap();
+            return Err(format!("sector {lba} differs (first at byte {at}: {:02x} vs {:02x})", x[at], y[at]));
+        }
+    }
+    Ok(a.length())
+}
+
+/// The disc's name from its ISO 9660 volume descriptor (sector 16), if it has one.
+pub fn volume_id(d: &mut dyn Disc) -> Option<String> {
+    let pvd = d.read_data(16).ok()?;
+    if &pvd[1..6] != b"CD001" { return None; }
+    Some(String::from_utf8_lossy(&pvd[40..72]).trim().to_string())
 }
 
 /// Find a file in the disc's root folder (ISO 9660) and return its contents.
@@ -404,6 +548,7 @@ impl Drop for Background {
 
 impl Disc for Background {
     fn tracks(&self) -> &[Track] { &self.tracks }
+    fn info(&self) -> String { "real CD drive".into() }
     fn length(&self) -> u32 { self.length }
     fn read_raw(&mut self, lba: u32, out: &mut [u8; RAW_SECTOR]) -> std::io::Result<()> {
         self.take(lba, out, true).unwrap()
@@ -428,3 +573,6 @@ pub fn find_ps1_disc() -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests;
